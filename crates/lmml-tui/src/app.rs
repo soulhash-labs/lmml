@@ -405,6 +405,12 @@ impl App {
                 None
             }
             AppEvent::ServerStatus(status) => {
+                self.status_message = match &status {
+                    ServerStatus::Starting { .. } => "Starting server".to_string(),
+                    ServerStatus::Ready { .. } => "Server ready".to_string(),
+                    ServerStatus::Failed { reason } => format!("Server failed: {reason}"),
+                    ServerStatus::Stopped => "Server stopped".to_string(),
+                };
                 self.server_status = status;
                 None
             }
@@ -2404,6 +2410,22 @@ mod tests {
         assert_eq!(quit, Some(Action::Quit));
         app.dispatch(quit.expect("quit action"));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn server_failure_replaces_stale_ready_message() {
+        let mut app = App::default();
+        app.status_message = "Server ready".to_string();
+
+        app.handle_event(AppEvent::ServerStatus(ServerStatus::Failed {
+            reason: "llama-server exited with signal: 11 (SIGSEGV)".to_string(),
+        }));
+
+        assert_eq!(
+            app.status_message,
+            "Server failed: llama-server exited with signal: 11 (SIGSEGV)"
+        );
+        assert!(matches!(app.server_status, ServerStatus::Failed { .. }));
     }
 
     #[test]
