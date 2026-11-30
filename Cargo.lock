@@ -1094,6 +1094,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lmml-sidecar"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "lmml-state"
 version = "0.1.0"
 dependencies = [

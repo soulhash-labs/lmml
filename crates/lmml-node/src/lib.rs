@@ -286,6 +286,7 @@ impl NodeSnapshot {
             auth_required: api_key(&self.config).is_some(),
             llama_cpp_commit: None,
             agentq: self.config.agentq.clone(),
+            runtime_capabilities: Vec::new(),
             extra: BTreeMap::new(),
         }
     }

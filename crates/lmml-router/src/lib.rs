@@ -943,6 +943,7 @@ fn aggregate_capabilities(state: &RouterAppState, probes: &[UpstreamProbe]) -> N
         auth_required: api_key(config).is_some(),
         llama_cpp_commit: None,
         agentq: None,
+        runtime_capabilities: Vec::new(),
         extra,
     }
 }
@@ -1948,6 +1949,7 @@ mod tests {
                             auth_required: false,
                             llama_cpp_commit: None,
                             agentq: None,
+                            runtime_capabilities: Vec::new(),
                             extra: BTreeMap::new(),
                         })
                     }

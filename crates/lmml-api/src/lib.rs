@@ -207,6 +207,123 @@ pub enum BackendKind {
     Unknown,
 }
 
+/// Runtime implementation identity independent of llama.cpp build flavors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeBackendId {
+    /// Standard llama.cpp deployment.
+    LlamaCpp,
+    /// PrismML llama.cpp deployment for Prism tensor formats.
+    Prism,
+    /// OpenSet-LLM CPU sidecar deployment.
+    OpenSet,
+}
+
+/// Wire protocol exposed by a runtime backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeProtocol {
+    /// OpenAI-compatible HTTP endpoints.
+    OpenAiCompatible,
+    /// LMML-native runtime protocol.
+    LmmlNative,
+    /// Protocol has not been qualified.
+    Unknown,
+}
+
+/// Qualification state for a runtime capability profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeQualification {
+    /// Visible for inspection but not eligible for routing.
+    #[default]
+    InspectionOnly,
+    /// Passed the required qualification receipt gates.
+    Qualified,
+    /// Explicitly prevented from new runtime admission.
+    Blocked,
+    /// Previously qualified but withdrawn.
+    Revoked,
+}
+
+/// CPU facts relevant to backend qualification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CpuCapabilityProfile {
+    /// CPU architecture, such as `x86_64`.
+    pub architecture: String,
+    /// Reported CPU model name.
+    pub model: Option<String>,
+    /// Reported microcode revision when available.
+    pub microcode: Option<String>,
+    /// Normalized instruction-set names.
+    pub instruction_sets: Vec<String>,
+    /// Physical core count when available.
+    pub physical_cores: Option<u32>,
+    /// Logical thread count when available.
+    pub logical_threads: Option<u32>,
+    /// NUMA node count when available.
+    pub numa_nodes: Option<u32>,
+}
+
+/// Memory facts relevant to backend qualification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryCapabilityProfile {
+    /// Total system memory in bytes.
+    pub total_bytes: u64,
+    /// Memory available to the runtime when measured.
+    pub available_bytes: Option<u64>,
+    /// Minimum memory required by the backend and model.
+    pub minimum_bytes: Option<u64>,
+    /// Whether current memory pressure blocks admission.
+    pub admission_blocked: bool,
+}
+
+/// Model representation accepted by a runtime backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeModelCompatibility {
+    /// Canonical model lineage identifier.
+    pub model_lineage_id: String,
+    /// Accepted GGUF tensor type names.
+    pub tensor_types: Vec<String>,
+    /// Whether a prepared derived artifact is required.
+    pub prepared_artifact_required: bool,
+    /// Whether a separate draft or MTP artifact is required.
+    pub draft_artifact_required: bool,
+}
+
+/// Versioned backend capabilities advertised by a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCapabilityProfile {
+    /// Capability schema version.
+    pub schema_version: u32,
+    /// Runtime implementation identity.
+    pub backend: RuntimeBackendId,
+    /// Protocol exposed by the runtime.
+    pub protocol: RuntimeProtocol,
+    /// CPU qualification facts.
+    pub cpu: CpuCapabilityProfile,
+    /// Memory qualification facts.
+    pub memory: MemoryCapabilityProfile,
+    /// Models accepted by this backend profile.
+    pub models: Vec<RuntimeModelCompatibility>,
+    /// Whether streaming responses are qualified.
+    pub streaming: bool,
+    /// Whether speculative decoding is qualified.
+    pub speculative_decoding: bool,
+    /// Whether persistent context resume is qualified.
+    pub context_resume: bool,
+    /// Maximum qualified context length.
+    pub max_context_tokens: Option<u32>,
+    /// Whether direct client access is permitted.
+    pub direct_client_access: bool,
+    /// Current routing qualification state.
+    pub qualification: RuntimeQualification,
+    /// Qualification receipt or evidence identifier.
+    pub qualification_receipt: Option<String>,
+}
+
 /// Operational role advertised by an LMML node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -363,6 +480,9 @@ pub struct NodeCapabilities {
     pub llama_cpp_commit: Option<String>,
     /// Optional AgentQ bridge descriptor.
     pub agentq: Option<AgentQDescriptor>,
+    /// Versioned backend-neutral runtime profiles. Empty preserves legacy nodes.
+    #[serde(default)]
+    pub runtime_capabilities: Vec<RuntimeCapabilityProfile>,
     /// Extension map for non-breaking additions.
     pub extra: BTreeMap<String, Value>,
 }
@@ -701,6 +821,7 @@ mod tests {
             auth_required: true,
             llama_cpp_commit: Some("abc123".to_string()),
             agentq: None,
+            runtime_capabilities: Vec::new(),
             extra: BTreeMap::new(),
         };
 
@@ -712,6 +833,79 @@ mod tests {
         assert_eq!(value["auth_required"], true);
         assert_eq!(value["supports_anthropic_messages"], true);
         assert_eq!(value["supports_responses"], true);
+    }
+
+    #[test]
+    fn runtime_capabilities_round_trip_and_preserve_open_set_identity() {
+        let profile = RuntimeCapabilityProfile {
+            schema_version: 1,
+            backend: RuntimeBackendId::OpenSet,
+            protocol: RuntimeProtocol::OpenAiCompatible,
+            cpu: CpuCapabilityProfile {
+                architecture: "x86_64".into(),
+                model: Some("Intel(R) Core(TM) i7".into()),
+                microcode: None,
+                instruction_sets: vec!["avx2".into()],
+                physical_cores: Some(8),
+                logical_threads: Some(8),
+                numa_nodes: Some(1),
+            },
+            memory: MemoryCapabilityProfile {
+                total_bytes: 64 << 30,
+                available_bytes: Some(48 << 30),
+                minimum_bytes: Some(8 << 30),
+                admission_blocked: false,
+            },
+            models: vec![RuntimeModelCompatibility {
+                model_lineage_id: "bonsai-2-27b".into(),
+                tensor_types: vec!["PTQ1_0".into()],
+                prepared_artifact_required: true,
+                draft_artifact_required: true,
+            }],
+            streaming: true,
+            speculative_decoding: true,
+            context_resume: true,
+            max_context_tokens: Some(16_384),
+            direct_client_access: false,
+            qualification: RuntimeQualification::InspectionOnly,
+            qualification_receipt: None,
+        };
+        let json = serde_json::to_string(&profile).expect("serialize runtime profile");
+        let decoded: RuntimeCapabilityProfile =
+            serde_json::from_str(&json).expect("deserialize runtime profile");
+
+        assert_eq!(decoded, profile);
+        assert!(json.contains("\"backend\":\"open_set\""));
+    }
+
+    #[test]
+    fn legacy_capabilities_default_runtime_profiles_to_empty() {
+        let legacy = json!({
+            "api_version": API_VERSION,
+            "lmml_version": "0.1.0",
+            "node_id": "legacy-node",
+            "node_name": "Legacy",
+            "public_url": null,
+            "roles": [],
+            "tags": [],
+            "privacy": "localhost_only",
+            "backend": "cpu_fallback",
+            "gpus": [],
+            "models": [],
+            "max_context_tokens": null,
+            "supports_infer": false,
+            "supports_chat_completions": false,
+            "supports_embeddings": false,
+            "supports_server_control": false,
+            "auth_required": false,
+            "llama_cpp_commit": null,
+            "agentq": null,
+            "extra": {}
+        });
+
+        let capabilities: NodeCapabilities =
+            serde_json::from_value(legacy).expect("deserialize legacy capabilities");
+        assert!(capabilities.runtime_capabilities.is_empty());
     }
 
     #[test]

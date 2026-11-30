@@ -1,0 +1,16 @@
+[package]
+name = "lmml-sidecar"
+version = "0.1.0"
+edition = "2021"
+description = "Generic supervised sidecar process boundary for lmml runtime adapters"
+license = "Apache-2.0"
+repository = "https://github.com/soulhash-labs/lmml"
+
+[dependencies]
+libc = "0.2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
