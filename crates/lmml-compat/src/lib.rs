@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Trusted llama.cpp runtime implementation selected for a GGUF model.
@@ -95,7 +96,7 @@ impl CommandRunner for RealCommandRunner {
 }
 
 /// Capabilities detected from a `llama-server` binary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlamaBinaryCapabilities {
     /// Version string reported by `llama-server --version`, if available.
     pub version: Option<String>,
@@ -123,6 +124,20 @@ pub struct LlamaBinaryCapabilities {
     pub flags: Vec<String>,
 }
 
+/// Capability evidence bound to the exact bytes of a llama-server executable.
+///
+/// This evidence describes the binary's advertised CLI surface only. It does
+/// not qualify a model, GPU kernel, numerical result, or production workload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedLlamaCapabilities {
+    /// Canonical executable path used for the probe.
+    pub executable: PathBuf,
+    /// SHA-256 digest of the executable bytes at probe time.
+    pub executable_sha256: String,
+    /// Capabilities advertised by the attested executable.
+    pub capabilities: LlamaBinaryCapabilities,
+}
+
 impl LlamaBinaryCapabilities {
     /// Run `llama-server --version` and `llama-server --help` to detect flags.
     #[tracing::instrument(fields(binary = %binary.display()))]
@@ -130,11 +145,63 @@ impl LlamaBinaryCapabilities {
         probe_with_runner(&RealCommandRunner, binary).await
     }
 
+    /// Probe and hash a llama-server executable without starting a model.
+    pub async fn probe_attested(binary: &Path) -> Result<AttestedLlamaCapabilities, CompatError> {
+        probe_attested_with_runner(&RealCommandRunner, binary, None).await
+    }
+
     fn has_any(&self, names: &[&str]) -> bool {
         names
             .iter()
             .any(|name| self.flags.iter().any(|flag| flag == name))
     }
+}
+
+/// Probe a llama-server binary and bind its capability evidence to its bytes.
+///
+/// When `expected_sha256` is supplied, a changed executable is rejected before
+/// its advertised flags are used. The injected runner keeps this contract
+/// testable without launching a real server.
+pub async fn probe_attested_with_runner<R>(
+    runner: &R,
+    binary: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<AttestedLlamaCapabilities, CompatError>
+where
+    R: CommandRunner + Sync,
+{
+    let executable =
+        tokio::fs::canonicalize(binary)
+            .await
+            .map_err(|source| CompatError::ExecutableRead {
+                binary: binary.to_path_buf(),
+                detail: source.to_string(),
+            })?;
+    let bytes =
+        tokio::fs::read(&executable)
+            .await
+            .map_err(|source| CompatError::ExecutableRead {
+                binary: executable.clone(),
+                detail: source.to_string(),
+            })?;
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    let executable_sha256 = format!("{:x}", digest.finalize());
+    if let Some(expected_sha256) = expected_sha256 {
+        if expected_sha256 != executable_sha256 {
+            return Err(CompatError::ExecutableHashMismatch {
+                binary: executable,
+                expected: expected_sha256.to_string(),
+                actual: executable_sha256,
+            });
+        }
+    }
+    let capabilities = probe_with_runner(runner, &executable).await?;
+    Ok(AttestedLlamaCapabilities {
+        executable,
+        executable_sha256,
+        capabilities,
+    })
 }
 
 /// Probe a llama-server binary with an injected command runner.
@@ -435,6 +502,26 @@ pub enum CompatError {
         /// Captured stderr or fallback error text.
         stderr: String,
     },
+    /// The executable could not be canonicalized or read for attestation.
+    #[error("failed to read llama-server executable {binary}: {detail}")]
+    ExecutableRead {
+        /// Binary path involved in the failure.
+        binary: PathBuf,
+        /// Underlying filesystem error text.
+        detail: String,
+    },
+    /// The executable changed since its attestation was recorded.
+    #[error(
+        "llama-server executable hash mismatch for {binary}: expected {expected}, got {actual}"
+    )]
+    ExecutableHashMismatch {
+        /// Binary path involved in the mismatch.
+        binary: PathBuf,
+        /// Persisted expected digest.
+        expected: String,
+        /// Digest observed during this probe.
+        actual: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -682,6 +769,50 @@ mod tests {
         assert!(caps.flash_attn);
         assert!(!caps.flash_attn_requires_value);
         assert!(caps.has_any(&["--model"]));
+    }
+
+    #[tokio::test]
+    async fn attested_probe_rejects_changed_executable() {
+        let path =
+            std::env::temp_dir().join(format!("lmml-compat-attestation-{}", std::process::id()));
+        std::fs::write(&path, b"server-bytes").expect("write test executable");
+        let digest = format!("{:x}", Sha256::digest(b"different-bytes"));
+        let runner = FakeRunner::default();
+
+        let result = probe_attested_with_runner(&runner, &path, Some(&digest)).await;
+        assert!(matches!(
+            result,
+            Err(CompatError::ExecutableHashMismatch { .. })
+        ));
+        std::fs::remove_file(path).expect("remove test executable");
+    }
+
+    #[tokio::test]
+    async fn attested_probe_returns_canonical_path_and_hash() {
+        let root = std::env::temp_dir().join(format!(
+            "lmml-compat-attestation-success-{}",
+            std::process::id()
+        ));
+        std::fs::write(&root, b"server-bytes").expect("write test executable");
+        let digest = format!("{:x}", Sha256::digest(b"server-bytes"));
+        let runner = FakeRunner::default()
+            .with(&root, &["--version"], FakeRunner::success("build\n"))
+            .with(
+                &root,
+                &["--help"],
+                FakeRunner::success("--model --ctx-size\n"),
+            );
+
+        let evidence = probe_attested_with_runner(&runner, &root, Some(&digest))
+            .await
+            .expect("attested probe");
+        assert_eq!(
+            evidence.executable,
+            std::fs::canonicalize(&root).expect("canonical path")
+        );
+        assert_eq!(evidence.executable_sha256, digest);
+        assert!(evidence.capabilities.flags.contains(&"--model".to_string()));
+        std::fs::remove_file(root).expect("remove test executable");
     }
 
     #[tokio::test]

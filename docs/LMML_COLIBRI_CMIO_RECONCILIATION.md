@@ -628,8 +628,14 @@ The following safe implementation slice is now present:
 - Resource accounting covers weights, KV cache, recurrent state, scratch and
   staging, expert cache, duplicated/transfer buffers, runtime overhead,
   headroom, storage, CPU share, and I/O budget.
+- Reservation lifecycle ownership covers lease binding, plan matching, single
+  ownership, normal release, revocation, and expiry detection.
+- The admission simulator returns explicit `Accepted`, `Uncertain`, and
+  `Rejected` results for lineage mismatch, missing freshness/I/O evidence,
+  stale snapshots, insufficient resources, and checked arithmetic failures.
 - Reservation tests cover checked overflow, duplicate identities, expiry,
-  release, concurrent admission, and backend-neutral serialization.
+  release, revocation, concurrent admission, lifecycle binding, and
+  backend-neutral serialization.
 - `docs/colibri-audit-e479104.md` records the pinned Colibri source audit at
   `e479104ae01bdc40ce81e675299b1d230891b321`.
 
@@ -641,6 +647,12 @@ artifacts or live execution evidence:
 - Kimi and Orion model execution;
 - performance receipts, baseline correctness fixtures, and measured memory;
 - scheduler selection, production leases, and automatic CMIO optimization.
+
+Runtime lease requests now carry optional CMIO placement-plan and reservation
+identifiers, and issued leases preserve those bindings. The binding is
+backward-compatible for legacy requests, but partial bindings fail closed.
+Persistent reservation creation/release around the detached runtime process
+still requires the next lifecycle integration slice.
 
 No model was downloaded, no inference engine was launched, and no experimental
 backend was enabled during this slice. The CMIO crate is a planning/admission
