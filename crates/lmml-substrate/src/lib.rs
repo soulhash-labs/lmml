@@ -16,12 +16,14 @@ use sha2::{Digest, Sha256};
 mod adapter;
 mod approval;
 mod lifecycle;
+mod qualification;
 mod storage;
 mod types;
 
 pub use adapter::*;
 pub use approval::*;
 pub use lifecycle::*;
+pub use qualification::*;
 pub use storage::{
     append_artifact_manifest, append_gguf_candidate_manifest, manifest_json,
     parse_artifact_manifest_json, parse_gguf_candidate_manifest_json, parse_manifest_json,

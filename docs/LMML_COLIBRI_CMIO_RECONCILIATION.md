@@ -163,6 +163,19 @@ receipt cannot drive routing.
 
 ## llama.cpp Capability Qualification
 
+Controlled qualification now has a signed authorization boundary in
+`lmml-substrate`. An authorization names one exact artifact, its canonical
+manifest and tokenizer hashes, the attested runtime executable hash, backend
+revision, reviewer, trust-root key, and the four required evidence classes:
+configuration, correctness, memory, and performance. The authorization is
+evidence-run permission only; it does not mark a runtime production-qualified,
+enable CMIO scheduling, or enable Colibri.
+
+The validator rejects lineage, artifact, canonical-manifest, tokenizer, and
+derived-source mismatches. Signature verification requires the configured
+operator trust root. No authorization has been issued for a real model in the
+current environment.
+
 For the pinned LMML llama.cpp build, inspect and test support for:
 
 | Capability | Candidate flags | Qualification requirement |
