@@ -38,6 +38,8 @@ or a detached signature.
 
 LMML must rehash the source before snapshot publication, the published
 snapshot after publication, and all launch inputs immediately before use.
+Absolute paths are diagnostic fields only. Snapshot ID, managed manifest hash,
+and artifact hash are the portable identities used after restart or migration.
 
 ### Trust and replay state
 
@@ -125,8 +127,10 @@ Preflight is ordered and fail-closed:
 9. Perform the required live launch-time hardware probe and compare it with
    the attested target. This is the first step that may inspect current
    hardware; it must occur after all static checks pass.
-10. Verify the approved private bind address, unused port, gateway policy,
-    authentication policy, and cancellation/shutdown policy.
+10. Verify the approved private transport, unused endpoint, gateway policy,
+    authentication policy, and cancellation/shutdown policy. Loopback binding
+    alone is insufficient: prefer a private Unix socket; otherwise use an
+    isolated network namespace or independently authenticated backend transport.
 11. Require the separate operator activation record.
 
 Failure before activation must not launch a process. It must release or
@@ -146,13 +150,21 @@ created
   -> operator_activated
   -> process_started
   -> runtime_verified
+  -> gateway_activation_intent
   -> gateway_activated
   -> lease_bound
+  -> activation_committed
 ```
 
 The current launch-free states remain distinct from these serving states:
 `simulation_verified` and `simulation_lease_bound` must never be consumed by
 runtime routing.
+
+The serving states require a schema migration with an explicit version. The
+migration must reject `simulation_lease_bound` anywhere a serving lease,
+gateway attestation, or routing decision is expected. Existing simulation
+transactions remain launch-free and can only recover to a terminal simulation
+outcome.
 
 Activation sequence:
 
@@ -161,14 +173,40 @@ Activation sequence:
 3. Start llama-server behind a blocked gateway using only snapshot inputs.
 4. Verify child identity, loader closure, model identity, private socket, and
    readiness while the gateway remains blocked.
-5. Verify the backend cannot be reached outside the gateway boundary.
+5. Verify the backend cannot be reached from a separate local client except
+   through the authenticated gateway transport.
 6. Generate configuration/deployment evidence.
-7. Atomically activate the gateway and bind the runtime lease.
-8. Permit the controlled qualification fixtures only.
+7. Persist `gateway_activation_intent` with an activation operation ID and
+   epoch.
+8. Activate the gateway, then bind the lease using the same package hash,
+   gateway ID, lease ID, authorization sequence, and activation epoch.
+9. Persist `activation_committed` only after both surfaces agree. Recovery
+   leaves the gateway blocked unless the complete agreement is durable.
+10. Permit the controlled qualification fixtures only.
 
 No direct backend endpoint may be returned to clients. The lease must contain
 the package hash, artifact hash, runtime hash, reservation ID, gateway ID, and
 authorization sequence.
+
+### Runtime identity and loader evidence
+
+The process-start marker must contain a launch nonce, PID, process start time,
+executable hash, package hash, and transaction ID. Recovery may associate a
+process with a transaction only when every field matches; PID alone is never
+sufficient.
+
+Static `ldd` resolution is preflight evidence, not the complete runtime
+closure. The selected backend must use one declared runtime mechanism, such as
+the dynamic-loader audit interface or `/proc/<pid>/maps` inspection after
+startup. The observed library paths and hashes must be namespace-checked,
+redacted where necessary, and bound into the runtime configuration receipt.
+
+### Runtime output handling
+
+Preflight scans only argv, templates, environment policy, and snapshot
+metadata. A mandatory redacting log/crash sink handles output created after
+launch. Raw logs and crash output must not enter durable state; quarantine may
+contain only the redacted output and its hash.
 
 ## 6. Result receipts
 
@@ -187,6 +225,13 @@ performance. Each receipt must contain:
 Receipt generation does not qualify the runtime automatically. A reviewer must
 compare the receipts with the policy and then issue a separate activation of
 the qualified profile.
+
+An unsupported measurement still produces a signed receipt containing
+`status: unsupported`, provider identity, reason, schema version, and all
+available measurements. The receipt policy declares whether that metric is
+required for automatic acceptance. A required unsupported result forces review
+rejection; an optional unsupported result remains reviewable but never becomes
+an implicit pass.
 
 ## 7. Failure and rollback
 
@@ -213,7 +258,13 @@ cleanup with the same operation key returns the original durable result.
 - Expired or mismatched CMIO reservations are rejected.
 - Operator activation is required and cannot be replayed.
 - Gateway remains blocked until runtime verification succeeds.
-- Backend direct access is rejected.
+- Backend direct access from a separate local client is rejected, including
+  attempts against loopback addresses and exposed ports.
+- Gateway activation and lease binding recover to blocked unless their package,
+  gateway, lease, epoch, and authorization identities all agree.
+- Runtime loader evidence includes libraries loaded after startup through the
+  declared observation mechanism.
+- PID reuse with a mismatched start marker cannot recover a serving process.
 - Child crash, readiness failure, cancellation, and timeout revoke or release
   exactly once.
 - Partial receipt quarantine failure produces `quarantine_failed`.
