@@ -4,7 +4,7 @@
 //! collection. It is deliberately separate from production runtime
 //! qualification and cannot enable CMIO scheduling by itself.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -119,6 +119,226 @@ pub struct QualificationCmioBinding {
     pub reservation_id: String,
     /// Signed resource-admission receipt identity.
     pub resource_admission_receipt_id: String,
+}
+
+/// Immutable identity for a private qualification deployment snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationSnapshotIdentity {
+    /// Contract schema version.
+    pub schema_version: u32,
+    /// Stable snapshot identifier.
+    pub snapshot_id: String,
+    /// Hashes of all source inputs copied into the snapshot.
+    pub source_hashes: Vec<Hash256>,
+    /// Hash of the atomically published snapshot inventory.
+    pub published_hash: Hash256,
+    /// Hash of the launch-time revalidation inventory.
+    pub launch_hash: Hash256,
+}
+
+/// Compute the deterministic identity of a loader dependency closure.
+pub fn loader_closure_hash(closure: &[LoaderLibraryEvidence]) -> Result<Hash256, SubstrateError> {
+    if closure.is_empty()
+        || closure
+            .iter()
+            .any(|entry| entry.path.as_os_str().is_empty() || entry.source.trim().is_empty())
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "loader closure is incomplete".into(),
+        ));
+    }
+    let mut ordered = closure.to_vec();
+    ordered.sort_by(|left, right| left.path.cmp(&right.path));
+    let payload = serde_json::to_vec(&ordered)
+        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+    Ok(crate::sha256_data(&payload))
+}
+
+/// Validate that snapshot publication and launch revalidation agree.
+pub fn validate_qualification_snapshot(
+    snapshot: &QualificationSnapshotIdentity,
+) -> Result<(), SubstrateError> {
+    if snapshot.schema_version != SCHEMA_VERSION
+        || snapshot.snapshot_id.trim().is_empty()
+        || snapshot.source_hashes.is_empty()
+        || snapshot.published_hash != snapshot.launch_hash
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification snapshot identity is incomplete or changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Signed result classes emitted after an authorized controlled run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualificationResultKind {
+    /// Configuration and deployment evidence.
+    Configuration,
+    /// Correctness fixture and output evidence.
+    Correctness,
+    /// Memory and resource measurements.
+    Memory,
+    /// Performance measurements.
+    Performance,
+}
+
+/// Common signed header for a post-run result receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationResultReceiptHeader {
+    /// Receipt schema version.
+    pub schema_version: u32,
+    /// Stable receipt identifier.
+    pub receipt_id: String,
+    /// Receipt class.
+    pub kind: QualificationResultKind,
+    /// Authorization that permitted the run.
+    pub authorization_id: String,
+    /// Shared authorization sequence.
+    pub authorization_sequence: u64,
+    /// Authorized signer key identity.
+    pub signer_key_id: String,
+    /// Immutable storage path for the receipt.
+    pub storage_path: PathBuf,
+    /// Hash of the canonical receipt payload.
+    pub payload_hash: Hash256,
+    /// Monotonic receipt sequence.
+    pub sequence: u64,
+}
+
+/// External anti-rollback state for result receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationReceiptAnchor {
+    /// Contract schema version.
+    pub schema_version: u32,
+    /// Highest accepted receipt sequence.
+    pub highest_sequence: u64,
+    /// Canonical state hash maintained outside the receipt.
+    pub state_hash: Hash256,
+}
+
+/// Validate a result header against its authorization and external anchor.
+pub fn validate_qualification_result_header(
+    header: &QualificationResultReceiptHeader,
+    authorization: &RuntimeQualificationAuthorization,
+    anchor: &QualificationReceiptAnchor,
+) -> Result<(), SubstrateError> {
+    if header.schema_version != SCHEMA_VERSION
+        || header.receipt_id.trim().is_empty()
+        || header.authorization_id != authorization.authorization_id
+        || header.authorization_sequence != authorization.sequence
+        || header.signer_key_id != authorization.receipt_policy.signing_key_id
+        || header.storage_path.as_os_str().is_empty()
+        || header.payload_hash == zero_hash()
+        || header.sequence <= anchor.highest_sequence
+        || anchor.schema_version != SCHEMA_VERSION
+        || anchor.state_hash == zero_hash()
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification result receipt is unbound, stale, or incomplete".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Outcome of scanning a launch input for secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationSecretScan {
+    /// Versioned policy reference.
+    pub policy: QualificationPolicyReference,
+    /// Hashes of scanned input categories; values are never stored.
+    pub scanned_inputs: BTreeMap<String, Hash256>,
+    /// Number of values redacted before persistence.
+    pub redacted_values: u64,
+    /// Whether the scan passed without unredacted secret material.
+    pub passed: bool,
+}
+
+/// Validate secret-scan evidence before any captured data is persisted.
+pub fn validate_secret_scan(scan: &QualificationSecretScan) -> Result<(), SubstrateError> {
+    let required = [
+        "argv",
+        "template",
+        "environment",
+        "logs",
+        "crash_output",
+        "snapshot",
+    ];
+    if scan.policy.policy_id.trim().is_empty()
+        || scan.scanned_inputs.keys().any(|key| key.trim().is_empty())
+        || required
+            .iter()
+            .any(|key| !scan.scanned_inputs.contains_key(*key))
+        || !scan.passed
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "secret scan is missing, failed, or incomplete".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Ordered CMIO transaction states for a controlled qualification run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualificationTransactionState {
+    Reserved,
+    AuthorizationBound,
+    Launching,
+    Verified,
+    LeaseBound,
+    RolledBack,
+}
+
+/// Validate one forward or rollback transaction transition.
+pub fn validate_qualification_transition(
+    from: Option<QualificationTransactionState>,
+    to: QualificationTransactionState,
+) -> Result<(), SubstrateError> {
+    let valid = matches!(
+        (from, to),
+        (None, QualificationTransactionState::Reserved)
+            | (
+                Some(QualificationTransactionState::Reserved),
+                QualificationTransactionState::AuthorizationBound,
+            )
+            | (
+                Some(QualificationTransactionState::AuthorizationBound),
+                QualificationTransactionState::Launching,
+            )
+            | (
+                Some(QualificationTransactionState::Launching),
+                QualificationTransactionState::Verified,
+            )
+            | (
+                Some(QualificationTransactionState::Verified),
+                QualificationTransactionState::LeaseBound,
+            )
+            | (
+                Some(QualificationTransactionState::Reserved),
+                QualificationTransactionState::RolledBack,
+            )
+            | (
+                Some(QualificationTransactionState::AuthorizationBound),
+                QualificationTransactionState::RolledBack,
+            )
+            | (
+                Some(QualificationTransactionState::Launching),
+                QualificationTransactionState::RolledBack,
+            )
+            | (
+                Some(QualificationTransactionState::Verified),
+                QualificationTransactionState::RolledBack,
+            ),
+    );
+    if valid {
+        Ok(())
+    } else {
+        Err(SubstrateError::InvalidApprovalContract(
+            "invalid qualification transaction transition".into(),
+        ))
+    }
 }
 
 /// Signed authorization for a single controlled runtime qualification.
@@ -597,5 +817,57 @@ mod tests {
         let mut replayed = authorization;
         replayed.sequence = 0;
         assert!(validate_qualification_replay(&replayed, &anchor).is_err());
+    }
+
+    #[test]
+    fn snapshot_loader_and_transaction_contracts_fail_closed() {
+        let closure = vec![LoaderLibraryEvidence {
+            path: PathBuf::from("/lib/libc.so.6"),
+            sha256: Hash256::parse("a".repeat(64)).expect("hash"),
+            source: "ldd".into(),
+        }];
+        assert_ne!(
+            loader_closure_hash(&closure).expect("closure hash"),
+            zero_hash()
+        );
+        let snapshot = QualificationSnapshotIdentity {
+            schema_version: SCHEMA_VERSION,
+            snapshot_id: "snapshot-1".into(),
+            source_hashes: vec![Hash256::parse("b".repeat(64)).expect("hash")],
+            published_hash: Hash256::parse("c".repeat(64)).expect("hash"),
+            launch_hash: Hash256::parse("c".repeat(64)).expect("hash"),
+        };
+        validate_qualification_snapshot(&snapshot).expect("snapshot");
+        assert!(validate_qualification_transition(
+            Some(QualificationTransactionState::LeaseBound),
+            QualificationTransactionState::Launching
+        )
+        .is_err());
+        validate_qualification_transition(
+            Some(QualificationTransactionState::Launching),
+            QualificationTransactionState::RolledBack,
+        )
+        .expect("rollback");
+    }
+
+    #[test]
+    fn secret_scan_requires_all_capture_categories() {
+        let scan = QualificationSecretScan {
+            policy: policy("secret-scan-v1"),
+            scanned_inputs: [
+                "argv",
+                "template",
+                "environment",
+                "logs",
+                "crash_output",
+                "snapshot",
+            ]
+            .into_iter()
+            .map(|key| (key.into(), Hash256::parse("d".repeat(64)).expect("hash")))
+            .collect(),
+            redacted_values: 0,
+            passed: true,
+        };
+        validate_secret_scan(&scan).expect("complete scan");
     }
 }
