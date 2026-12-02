@@ -222,6 +222,16 @@ impl QualificationJournalStore {
             .and_then(|entry| entry.result.as_deref())
     }
 
+    /// Return the validated journal entries for inspection and recovery diagnostics.
+    pub fn entries(&self) -> &[QualificationOperationRecord] {
+        &self.document.entries
+    }
+
+    /// Return the external anti-rollback anchor currently bound to the journal.
+    pub fn anchor(&self) -> &QualificationJournalAnchor {
+        &self.anchor
+    }
+
     fn new_entry(
         &self,
         operation_id: &str,
@@ -342,6 +352,167 @@ impl QualificationJournalStore {
     }
 }
 
+/// Persisted transaction document guarded by a compare-and-swap generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct QualificationTransactionDocument {
+    schema_version: u32,
+    generation: u64,
+    transaction: QualificationTransaction,
+    transaction_hash: Hash256,
+}
+
+/// Persist a transaction atomically and reject stale writers.
+pub fn persist_qualification_transaction(
+    path: impl AsRef<Path>,
+    transaction: &QualificationTransaction,
+    expected_generation: u64,
+) -> Result<u64, SubstrateError> {
+    let path = path.as_ref();
+    let current = load_qualification_transaction(path)?;
+    let current_generation = current.as_ref().map_or(0, |(generation, _)| *generation);
+    if current_generation != expected_generation {
+        return Err(SubstrateError::ApprovalRollback(format!(
+            "qualification transaction generation conflict: expected {expected_generation}, current {current_generation}"
+        )));
+    }
+    let generation = expected_generation + 1;
+    let transaction_hash = crate::sha256_data(
+        &serde_json::to_vec(transaction)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
+    );
+    let document = QualificationTransactionDocument {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        generation,
+        transaction: transaction.clone(),
+        transaction_hash,
+    };
+    let parent = path.parent().ok_or_else(|| {
+        SubstrateError::InvalidApprovalContract("transaction path has no parent".into())
+    })?;
+    fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let payload = serde_json::to_vec_pretty(&document)
+        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+    let temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|source| SubstrateError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    temporary
+        .as_file()
+        .write_all(&payload)
+        .map_err(|source| SubstrateError::Io {
+            path: temporary.path().to_path_buf(),
+            source,
+        })?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|source| SubstrateError::Io {
+            path: temporary.path().to_path_buf(),
+            source,
+        })?;
+    temporary
+        .persist(path)
+        .map_err(|error| SubstrateError::Io {
+            path: path.to_path_buf(),
+            source: error.error,
+        })?;
+    sync_directory(parent)?;
+    Ok(generation)
+}
+
+/// Load and validate a transaction document for restart recovery.
+pub fn load_qualification_transaction(
+    path: impl AsRef<Path>,
+) -> Result<Option<(u64, QualificationTransaction)>, SubstrateError> {
+    let path = path.as_ref();
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(SubstrateError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+    };
+    let document: QualificationTransactionDocument = serde_json::from_slice(&bytes)
+        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+    let expected_hash = crate::sha256_data(
+        &serde_json::to_vec(&document.transaction)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
+    );
+    if document.schema_version != JOURNAL_SCHEMA_VERSION
+        || document.generation == 0
+        || expected_hash != document.transaction_hash
+    {
+        return Err(SubstrateError::ApprovalRollback(
+            "qualification transaction document is corrupt".into(),
+        ));
+    }
+    Ok(Some((document.generation, document.transaction)))
+}
+
+/// Execute the complete simulated lifecycle and persist each transition.
+pub fn execute_simulated_qualification(
+    transaction_id: impl Into<String>,
+    input: QualificationTransactionInput,
+    journal: &mut QualificationJournalStore,
+    transaction_path: impl AsRef<Path>,
+    revocation_epoch: u64,
+) -> Result<QualificationTransaction, SubstrateError> {
+    let transaction_id = transaction_id.into();
+    let authorization_sequence = input.authorization.sequence;
+    let mut transaction = QualificationTransaction::reserve(transaction_id.clone(), input)?;
+    let mut generation = 0;
+    let reserve_operation = format!("{transaction_id}-reserve");
+    let reserve_payload = crate::sha256_data(reserve_operation.as_bytes());
+    journal.start(
+        &reserve_operation,
+        &reserve_operation,
+        reserve_payload.clone(),
+    )?;
+    journal.complete(
+        &reserve_operation,
+        &reserve_operation,
+        reserve_payload,
+        "reserved",
+        authorization_sequence,
+        revocation_epoch,
+    )?;
+    generation =
+        persist_qualification_transaction(transaction_path.as_ref(), &transaction, generation)?;
+    for next in [
+        QualificationTransactionState::AuthorizationBound,
+        QualificationTransactionState::LaunchPending,
+        QualificationTransactionState::SimulationVerified,
+        QualificationTransactionState::SimulationLeaseBound,
+    ] {
+        let operation_id = format!(
+            "{transaction_id}-{}",
+            serde_json::to_string(&next).unwrap_or_default()
+        );
+        let idempotency_key = operation_id.clone();
+        let payload_hash = crate::sha256_data(operation_id.as_bytes());
+        journal.start(&operation_id, &idempotency_key, payload_hash.clone())?;
+        transaction.advance(next)?;
+        journal.complete(
+            &operation_id,
+            &idempotency_key,
+            payload_hash,
+            "applied",
+            authorization_sequence,
+            revocation_epoch,
+        )?;
+        generation =
+            persist_qualification_transaction(transaction_path.as_ref(), &transaction, generation)?;
+    }
+    Ok(transaction)
+}
+
 fn validate_journal(document: &QualificationJournalDocument) -> Result<(), SubstrateError> {
     if document.schema_version != JOURNAL_SCHEMA_VERSION
         || document.state_hash != journal_state_hash(&document.entries)?
@@ -400,6 +571,7 @@ fn sync_directory(path: &Path) -> Result<(), SubstrateError> {
 }
 
 /// Inputs validated before a qualification transaction can reserve resources.
+#[derive(Debug, Deserialize)]
 pub struct QualificationTransactionInput {
     /// Signed authorization for this exact run.
     pub authorization: RuntimeQualificationAuthorization,
@@ -654,6 +826,13 @@ mod tests {
             failure: None,
             receipt_paths: Vec::new(),
         };
+        let transaction_path = directory.path().join("transaction.json");
+        let generation = persist_qualification_transaction(&transaction_path, &transaction, 0)
+            .expect("persist transaction");
+        let recovered = load_qualification_transaction(&transaction_path)
+            .expect("load transaction")
+            .expect("transaction document");
+        assert_eq!(recovered, (generation, transaction.clone()));
         assert!(
             recover_qualification_transaction(&mut transaction, directory.path()).expect("recover")
         );

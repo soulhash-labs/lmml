@@ -192,6 +192,78 @@ pub(crate) enum ModelCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect a launch-free qualification journal and transaction document.
+    QualificationStatus {
+        /// Durable qualification operation journal.
+        #[arg(long)]
+        journal: PathBuf,
+        /// External journal anti-rollback anchor.
+        #[arg(long)]
+        anchor: PathBuf,
+        /// Persisted qualification transaction document.
+        #[arg(long)]
+        transaction: PathBuf,
+        /// Current authorization sequence.
+        #[arg(long)]
+        authorization_sequence: u64,
+        /// Current revocation epoch.
+        #[arg(long)]
+        revocation_epoch: u64,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute the complete launch-free qualification lifecycle from a JSON input.
+    QualificationSimulate {
+        /// JSON qualification transaction input.
+        #[arg(long)]
+        input: PathBuf,
+        /// Stable transaction identifier.
+        #[arg(long)]
+        transaction_id: String,
+        /// Durable qualification operation journal.
+        #[arg(long)]
+        journal: PathBuf,
+        /// External journal anti-rollback anchor.
+        #[arg(long)]
+        anchor: PathBuf,
+        /// Persisted qualification transaction document.
+        #[arg(long)]
+        transaction: PathBuf,
+        /// Current authorization sequence.
+        #[arg(long)]
+        authorization_sequence: u64,
+        /// Current revocation epoch.
+        #[arg(long)]
+        revocation_epoch: u64,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recover an incomplete launch-free qualification transaction.
+    QualificationRecover {
+        /// Durable qualification operation journal.
+        #[arg(long)]
+        journal: PathBuf,
+        /// External journal anti-rollback anchor.
+        #[arg(long)]
+        anchor: PathBuf,
+        /// Persisted qualification transaction document.
+        #[arg(long)]
+        transaction: PathBuf,
+        /// Quarantine root for partial receipts.
+        #[arg(long)]
+        quarantine_root: PathBuf,
+        /// Current authorization sequence.
+        #[arg(long)]
+        authorization_sequence: u64,
+        /// Current revocation epoch.
+        #[arg(long)]
+        revocation_epoch: u64,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Re-hash a canonical directory and compare it with its manifest.
     Verify {
         /// Root directory containing the canonical Safetensors files.
@@ -518,6 +590,57 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
             snapshot_root: snapshot_root.as_deref(),
             json,
         }),
+        ModelCommand::QualificationStatus {
+            journal,
+            anchor,
+            transaction,
+            authorization_sequence,
+            revocation_epoch,
+            json,
+        } => qualification_status(
+            &journal,
+            &anchor,
+            &transaction,
+            authorization_sequence,
+            revocation_epoch,
+            json,
+        ),
+        ModelCommand::QualificationSimulate {
+            input,
+            transaction_id,
+            journal,
+            anchor,
+            transaction,
+            authorization_sequence,
+            revocation_epoch,
+            json,
+        } => qualification_simulate(QualificationSimulateOptions {
+            input: &input,
+            transaction_id: &transaction_id,
+            journal: &journal,
+            anchor: &anchor,
+            transaction: &transaction,
+            authorization_sequence,
+            revocation_epoch,
+            json,
+        }),
+        ModelCommand::QualificationRecover {
+            journal,
+            anchor,
+            transaction,
+            quarantine_root,
+            authorization_sequence,
+            revocation_epoch,
+            json,
+        } => qualification_recover(
+            &journal,
+            &anchor,
+            &transaction,
+            &quarantine_root,
+            authorization_sequence,
+            revocation_epoch,
+            json,
+        ),
         ModelCommand::RotateApprovalTrustRoot {
             old_root,
             old_private_key,
@@ -1175,6 +1298,208 @@ fn template_status(options: TemplateStatusOptions<'_>) -> i32 {
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let payload = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     serde_json::from_str(&payload).map_err(|error| error.to_string())
+}
+
+fn qualification_status(
+    journal_path: &Path,
+    anchor_path: &Path,
+    transaction_path: &Path,
+    authorization_sequence: u64,
+    revocation_epoch: u64,
+    json: bool,
+) -> i32 {
+    let journal = match lmml_substrate::QualificationJournalStore::open(
+        journal_path,
+        anchor_path,
+        authorization_sequence,
+        revocation_epoch,
+    ) {
+        Ok(journal) => journal,
+        Err(error) => return model_cli_error("qualification journal", error),
+    };
+    let transaction = match lmml_substrate::load_qualification_transaction(transaction_path) {
+        Ok(transaction) => transaction,
+        Err(error) => return model_cli_error("qualification transaction", error),
+    };
+    let output = serde_json::json!({
+        "launch_free": true,
+        "journal_anchor": journal.anchor(),
+        "journal_entries": journal.entries(),
+        "transaction": transaction,
+    });
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).expect("qualification status serialization")
+        );
+    } else {
+        println!("launch-free qualification diagnostics");
+        println!("journal entries: {}", journal.entries().len());
+        match transaction {
+            Some((generation, transaction)) => {
+                println!("transaction generation: {generation}");
+                println!("transaction state: {:?}", transaction.state);
+                println!("reservation: {}", transaction.reservation_id);
+            }
+            None => println!("transaction: not found"),
+        }
+    }
+    0
+}
+
+fn qualification_recover(
+    journal_path: &Path,
+    anchor_path: &Path,
+    transaction_path: &Path,
+    quarantine_root: &Path,
+    authorization_sequence: u64,
+    revocation_epoch: u64,
+    json: bool,
+) -> i32 {
+    let mut journal = match lmml_substrate::QualificationJournalStore::open(
+        journal_path,
+        anchor_path,
+        authorization_sequence,
+        revocation_epoch,
+    ) {
+        Ok(journal) => journal,
+        Err(error) => return model_cli_error("qualification journal", error),
+    };
+    let Some((generation, mut transaction)) =
+        (match lmml_substrate::load_qualification_transaction(transaction_path) {
+            Ok(transaction) => transaction,
+            Err(error) => return model_cli_error("qualification transaction", error),
+        })
+    else {
+        return model_cli_error(
+            "qualification recovery",
+            "transaction document does not exist",
+        );
+    };
+    let changed = match lmml_substrate::recover_qualification_transaction(
+        &mut transaction,
+        quarantine_root,
+    ) {
+        Ok(changed) => changed,
+        Err(error) => return model_cli_error("qualification recovery", error),
+    };
+    let operation_id = format!("{}-recover", transaction.transaction_id);
+    let payload_hash = lmml_substrate::sha256_data(
+        format!("{}:{:?}", transaction.transaction_id, transaction.state).as_bytes(),
+    );
+    if let Err(error) = journal
+        .start(&operation_id, &operation_id, payload_hash.clone())
+        .and_then(|_| {
+            journal.complete(
+                &operation_id,
+                &operation_id,
+                payload_hash,
+                if changed {
+                    "recovered"
+                } else {
+                    "already_terminal"
+                },
+                transaction.authorization_sequence,
+                revocation_epoch,
+            )
+        })
+    {
+        return model_cli_error("qualification recovery journal", error);
+    }
+    if changed {
+        if let Err(error) = lmml_substrate::persist_qualification_transaction(
+            transaction_path,
+            &transaction,
+            generation,
+        ) {
+            return model_cli_error("qualification recovery persistence", error);
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "launch_free": true,
+                "changed": changed,
+                "transaction": transaction,
+            })
+        );
+    } else {
+        println!(
+            "qualification recovery: {} ({:?})",
+            if changed {
+                "recovered and rolled back"
+            } else {
+                "already terminal"
+            },
+            transaction.state
+        );
+    }
+    0
+}
+
+struct QualificationSimulateOptions<'a> {
+    input: &'a Path,
+    transaction_id: &'a str,
+    journal: &'a Path,
+    anchor: &'a Path,
+    transaction: &'a Path,
+    authorization_sequence: u64,
+    revocation_epoch: u64,
+    json: bool,
+}
+
+fn qualification_simulate(options: QualificationSimulateOptions<'_>) -> i32 {
+    let input: lmml_substrate::QualificationTransactionInput = match read_json(options.input) {
+        Ok(input) => input,
+        Err(error) => return model_cli_error("qualification input", error),
+    };
+    if input.authorization.sequence != options.authorization_sequence {
+        return model_cli_error(
+            "qualification input",
+            "authorization sequence does not match the current sequence",
+        );
+    }
+    let mut journal = match lmml_substrate::QualificationJournalStore::open(
+        options.journal,
+        options.anchor,
+        options.authorization_sequence,
+        options.revocation_epoch,
+    ) {
+        Ok(journal) => journal,
+        Err(error) => return model_cli_error("qualification journal", error),
+    };
+    let transaction = match lmml_substrate::execute_simulated_qualification(
+        options.transaction_id,
+        input,
+        &mut journal,
+        options.transaction,
+        options.revocation_epoch,
+    ) {
+        Ok(transaction) => transaction,
+        Err(error) => return model_cli_error("qualification simulation", error),
+    };
+    let output = serde_json::json!({
+        "launch_free": true,
+        "state": transaction.state,
+        "transaction": transaction,
+        "journal_anchor": journal.anchor(),
+        "journal_entries": journal.entries().len(),
+        "qualification": "simulation_verified",
+    });
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).expect("qualification simulation serialization")
+        );
+    } else {
+        println!("launch-free qualification simulation complete");
+        println!("transaction: {}", options.transaction_id);
+        println!("state: {:?}", output["state"]);
+        println!("journal entries: {}", journal.entries().len());
+        println!("qualification: simulation_verified");
+    }
+    0
 }
 
 fn model_cli_error(context: &str, error: impl std::fmt::Display) -> i32 {
