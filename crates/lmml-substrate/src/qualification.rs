@@ -121,6 +121,119 @@ pub struct QualificationCmioBinding {
     pub resource_admission_receipt_id: String,
 }
 
+/// Identity recorded when the attested runtime process starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationProcessIdentity {
+    /// Per-launch nonce that prevents PID reuse from being accepted.
+    pub launch_nonce: String,
+    /// Operating-system process identifier.
+    pub pid: u32,
+    /// Process start time from the operating system.
+    pub process_start_time: String,
+    /// Hash of the executable actually launched.
+    pub executable_hash: Hash256,
+    /// Hash of the immutable qualification package.
+    pub package_hash: Hash256,
+    /// Transaction that owns the process.
+    pub transaction_id: String,
+}
+
+/// Validate the fields required to associate a process with a transaction.
+pub fn validate_qualification_process_identity(
+    identity: &QualificationProcessIdentity,
+) -> Result<(), SubstrateError> {
+    if identity.launch_nonce.trim().is_empty()
+        || identity.pid == 0
+        || identity.process_start_time.trim().is_empty()
+        || identity.executable_hash == zero_hash()
+        || identity.package_hash == zero_hash()
+        || identity.transaction_id.trim().is_empty()
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification process identity is incomplete".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Durable identity shared by gateway activation and lease binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationActivationBinding {
+    /// Journal operation that coordinates activation.
+    pub operation_id: String,
+    /// Monotonic activation epoch.
+    pub epoch: u64,
+    /// Immutable qualification package hash.
+    pub package_hash: Hash256,
+    /// Stable gateway identity.
+    pub gateway_id: String,
+    /// Runtime lease identity.
+    pub lease_id: String,
+    /// Authorization sequence shared by both surfaces.
+    pub authorization_sequence: u64,
+}
+
+/// Validate gateway/lease activation identity before serving is enabled.
+pub fn validate_qualification_activation_binding(
+    binding: &QualificationActivationBinding,
+) -> Result<(), SubstrateError> {
+    if binding.operation_id.trim().is_empty()
+        || binding.epoch == 0
+        || binding.package_hash == zero_hash()
+        || binding.gateway_id.trim().is_empty()
+        || binding.lease_id.trim().is_empty()
+        || binding.authorization_sequence == 0
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification activation binding is incomplete".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Status of one measured qualification metric.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualificationMeasurementStatus {
+    /// The provider returned a measured value.
+    Measured,
+    /// The provider cannot expose this metric; review policy decides whether
+    /// that is acceptable.
+    Unsupported,
+}
+
+/// Signed evidence for a measured or unavailable qualification metric.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationMeasurementEvidence {
+    /// Metric name, such as `logits`, `vram`, or `peak_rss`.
+    pub metric: String,
+    /// Measurement status.
+    pub status: QualificationMeasurementStatus,
+    /// Provider identity and version.
+    pub provider: String,
+    /// Reason required when status is unsupported.
+    pub reason: Option<String>,
+    /// Hash of the measured value or a canonical unsupported marker.
+    pub value_hash: Hash256,
+}
+
+/// Validate explicit unsupported-metric evidence without treating it as a pass.
+pub fn validate_qualification_measurement(
+    evidence: &QualificationMeasurementEvidence,
+) -> Result<(), SubstrateError> {
+    if evidence.metric.trim().is_empty()
+        || evidence.provider.trim().is_empty()
+        || evidence.value_hash == zero_hash()
+        || (matches!(evidence.status, QualificationMeasurementStatus::Unsupported)
+            && evidence.reason.as_deref().is_none_or(str::is_empty))
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification measurement evidence is incomplete".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Immutable identity for a private qualification deployment snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QualificationSnapshotIdentity {
@@ -293,6 +406,13 @@ pub enum QualificationTransactionState {
     Revoked,
     Expired,
     QuarantineFailed,
+    OperatorActivated,
+    ProcessStarted,
+    RuntimeVerified,
+    GatewayActivationIntent,
+    GatewayActivated,
+    LeaseBound,
+    ActivationCommitted,
 }
 
 /// Validate one forward or rollback transaction transition.
@@ -353,6 +473,62 @@ pub fn validate_qualification_transition(
             )
             | (
                 Some(QualificationTransactionState::SimulationLeaseBound),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::LaunchPending),
+                QualificationTransactionState::OperatorActivated,
+            )
+            | (
+                Some(QualificationTransactionState::OperatorActivated),
+                QualificationTransactionState::ProcessStarted,
+            )
+            | (
+                Some(QualificationTransactionState::ProcessStarted),
+                QualificationTransactionState::RuntimeVerified,
+            )
+            | (
+                Some(QualificationTransactionState::RuntimeVerified),
+                QualificationTransactionState::GatewayActivationIntent,
+            )
+            | (
+                Some(QualificationTransactionState::GatewayActivationIntent),
+                QualificationTransactionState::GatewayActivated,
+            )
+            | (
+                Some(QualificationTransactionState::GatewayActivated),
+                QualificationTransactionState::LeaseBound,
+            )
+            | (
+                Some(QualificationTransactionState::LeaseBound),
+                QualificationTransactionState::ActivationCommitted,
+            )
+            | (
+                Some(QualificationTransactionState::OperatorActivated),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::ProcessStarted),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::RuntimeVerified),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::GatewayActivationIntent),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::GatewayActivated),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::LeaseBound),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::ActivationCommitted),
                 QualificationTransactionState::Revoked,
             ),
     );

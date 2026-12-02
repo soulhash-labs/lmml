@@ -794,6 +794,13 @@ pub fn recover_qualification_transaction(
             | QualificationTransactionState::LaunchPending
             | QualificationTransactionState::SimulationVerified
             | QualificationTransactionState::SimulationLeaseBound
+            | QualificationTransactionState::OperatorActivated
+            | QualificationTransactionState::ProcessStarted
+            | QualificationTransactionState::RuntimeVerified
+            | QualificationTransactionState::GatewayActivationIntent
+            | QualificationTransactionState::GatewayActivated
+            | QualificationTransactionState::LeaseBound
+            | QualificationTransactionState::ActivationCommitted
     ) {
         return transaction.rollback(
             quarantine_root,
