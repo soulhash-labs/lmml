@@ -160,6 +160,10 @@ pub struct RuntimeQualificationAuthorization {
     pub signing_algorithm: String,
     /// Immutable public-key fingerprint.
     pub public_key_fingerprint: Hash256,
+    /// Trust-root epoch used when this authorization was signed.
+    pub trust_root_epoch: u64,
+    /// Revocation-state hash observed when this authorization was signed.
+    pub revocation_state_hash: Hash256,
     /// Hash of the canonical unsigned, domain-separated payload.
     pub canonical_payload_hash: Hash256,
     /// Complete resolved loader closure.
@@ -180,6 +184,45 @@ pub struct RuntimeQualificationAuthorization {
     pub moe_placement_policy: QualificationPolicyReference,
     /// CMIO binding, mandatory when scheduling is requested.
     pub cmio: Option<QualificationCmioBinding>,
+}
+
+/// External anti-replay state for qualification authorizations.
+///
+/// This state is persisted separately from an authorization and must advance
+/// monotonically. It is not sufficient to verify the authorization signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationAuthorizationAnchor {
+    /// Contract schema version.
+    pub schema_version: u32,
+    /// Highest authorization sequence accepted for this trust root.
+    pub highest_sequence: u64,
+    /// Current trust-root epoch.
+    pub trust_root_epoch: u64,
+    /// Current revocation epoch.
+    pub revocation_epoch: u64,
+    /// Hash of the current signed revocation state.
+    pub revocation_state_hash: Hash256,
+    /// Hash of the canonical anchor payload.
+    pub state_hash: Hash256,
+}
+
+/// Reject an authorization that is stale, replayed, or based on revoked state.
+pub fn validate_qualification_replay(
+    authorization: &RuntimeQualificationAuthorization,
+    anchor: &QualificationAuthorizationAnchor,
+) -> Result<(), SubstrateError> {
+    validate_authorization_fields(authorization)?;
+    if anchor.schema_version != SCHEMA_VERSION
+        || anchor.state_hash == zero_hash()
+        || authorization.sequence <= anchor.highest_sequence
+        || authorization.trust_root_epoch != anchor.trust_root_epoch
+        || authorization.revocation_state_hash != anchor.revocation_state_hash
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification authorization is stale, replayed, or revoked".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate that an authorization names the exact imported substrate and artifact.
@@ -253,6 +296,7 @@ pub fn verify_runtime_qualification_authorization(
     if authorization.signature_hex.is_empty()
         || authorization.signing_key_id != trust_root.key_id
         || authorization.receipt_policy.signing_key_id != trust_root.key_id
+        || authorization.trust_root_epoch != trust_root.key_epoch
     {
         return Err(SubstrateError::ApprovalSignatureInvalid);
     }
@@ -344,6 +388,8 @@ fn validate_authorization_fields(
             .is_empty()
         || authorization.receipt_policy.shared_authorization_sequence != authorization.sequence
         || authorization.signing_algorithm != "ed25519"
+        || authorization.trust_root_epoch == 0
+        || authorization.revocation_state_hash == zero_hash()
         || authorization.loader_closure.is_empty()
         || authorization
             .model_compatibility
@@ -460,6 +506,8 @@ mod tests {
             signature_hex: String::new(),
             signing_algorithm: "ed25519".into(),
             public_key_fingerprint: Hash256::parse("e".repeat(64)).expect("hash"),
+            trust_root_epoch: 1,
+            revocation_state_hash: Hash256::parse("9".repeat(64)).expect("hash"),
             canonical_payload_hash: zero_hash(),
             loader_closure: vec![LoaderLibraryEvidence {
                 path: PathBuf::from("/usr/lib/libc.so.6"),
@@ -527,5 +575,27 @@ mod tests {
         assert!(
             sign_runtime_qualification_authorization(&mut authorization, &private_key).is_err()
         );
+    }
+
+    #[test]
+    fn replay_validation_requires_new_sequence_and_current_revocation_state() {
+        let (root, private_key) =
+            crate::generate_approval_trust_root("qualification-key").expect("root");
+        let mut authorization = authorization(&root.key_id);
+        authorization.public_key_fingerprint = crate::sha256_data(root.public_key_hex.as_bytes());
+        sign_runtime_qualification_authorization(&mut authorization, &private_key).expect("sign");
+        let anchor = QualificationAuthorizationAnchor {
+            schema_version: SCHEMA_VERSION,
+            highest_sequence: 0,
+            trust_root_epoch: 1,
+            revocation_epoch: 3,
+            revocation_state_hash: authorization.revocation_state_hash.clone(),
+            state_hash: Hash256::parse("a".repeat(64)).expect("hash"),
+        };
+        validate_qualification_replay(&authorization, &anchor).expect("fresh authorization");
+
+        let mut replayed = authorization;
+        replayed.sequence = 0;
+        assert!(validate_qualification_replay(&replayed, &anchor).is_err());
     }
 }
