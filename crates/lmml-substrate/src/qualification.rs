@@ -283,12 +283,16 @@ pub fn validate_secret_scan(scan: &QualificationSecretScan) -> Result<(), Substr
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualificationTransactionState {
+    Created,
     Reserved,
     AuthorizationBound,
-    Launching,
-    Verified,
-    LeaseBound,
-    RolledBack,
+    LaunchPending,
+    SimulationVerified,
+    SimulationLeaseBound,
+    Released,
+    Revoked,
+    Expired,
+    QuarantineFailed,
 }
 
 /// Validate one forward or rollback transaction transition.
@@ -298,38 +302,58 @@ pub fn validate_qualification_transition(
 ) -> Result<(), SubstrateError> {
     let valid = matches!(
         (from, to),
-        (None, QualificationTransactionState::Reserved)
+        (None, QualificationTransactionState::Created)
+            | (
+                Some(QualificationTransactionState::Created),
+                QualificationTransactionState::Reserved,
+            )
+            | (
+                Some(QualificationTransactionState::Created),
+                QualificationTransactionState::Revoked,
+            )
             | (
                 Some(QualificationTransactionState::Reserved),
                 QualificationTransactionState::AuthorizationBound,
             )
             | (
                 Some(QualificationTransactionState::AuthorizationBound),
-                QualificationTransactionState::Launching,
+                QualificationTransactionState::LaunchPending,
             )
             | (
-                Some(QualificationTransactionState::Launching),
-                QualificationTransactionState::Verified,
+                Some(QualificationTransactionState::LaunchPending),
+                QualificationTransactionState::SimulationVerified,
             )
             | (
-                Some(QualificationTransactionState::Verified),
-                QualificationTransactionState::LeaseBound,
+                Some(QualificationTransactionState::SimulationVerified),
+                QualificationTransactionState::SimulationLeaseBound,
             )
             | (
                 Some(QualificationTransactionState::Reserved),
-                QualificationTransactionState::RolledBack,
+                QualificationTransactionState::Expired,
             )
             | (
                 Some(QualificationTransactionState::AuthorizationBound),
-                QualificationTransactionState::RolledBack,
+                QualificationTransactionState::Revoked,
             )
             | (
-                Some(QualificationTransactionState::Launching),
-                QualificationTransactionState::RolledBack,
+                Some(QualificationTransactionState::LaunchPending),
+                QualificationTransactionState::Revoked,
             )
             | (
-                Some(QualificationTransactionState::Verified),
-                QualificationTransactionState::RolledBack,
+                Some(QualificationTransactionState::SimulationVerified),
+                QualificationTransactionState::Released,
+            )
+            | (
+                Some(QualificationTransactionState::SimulationVerified),
+                QualificationTransactionState::Revoked,
+            )
+            | (
+                Some(QualificationTransactionState::SimulationLeaseBound),
+                QualificationTransactionState::Released,
+            )
+            | (
+                Some(QualificationTransactionState::SimulationLeaseBound),
+                QualificationTransactionState::Revoked,
             ),
     );
     if valid {
@@ -839,13 +863,13 @@ mod tests {
         };
         validate_qualification_snapshot(&snapshot).expect("snapshot");
         assert!(validate_qualification_transition(
-            Some(QualificationTransactionState::LeaseBound),
-            QualificationTransactionState::Launching
+            Some(QualificationTransactionState::SimulationLeaseBound),
+            QualificationTransactionState::LaunchPending
         )
         .is_err());
         validate_qualification_transition(
-            Some(QualificationTransactionState::Launching),
-            QualificationTransactionState::RolledBack,
+            Some(QualificationTransactionState::LaunchPending),
+            QualificationTransactionState::Revoked,
         )
         .expect("rollback");
     }

@@ -4,7 +4,8 @@
 //! evidence without starting a process or probing hardware. It records the
 //! state machine and makes rollback idempotent before a launch adapter exists.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,386 @@ use crate::{
     QualificationSecretScan, QualificationSnapshotIdentity, QualificationTransactionState,
     RuntimeQualificationAuthorization, SubstrateError,
 };
+
+const JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+/// Durable operation phase in the cross-store qualification journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualificationOperationPhase {
+    Started,
+    Completed,
+}
+
+/// One hash-chained operation record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationOperationRecord {
+    /// Journal schema version.
+    pub schema_version: u32,
+    /// Monotonic journal generation.
+    pub generation: u64,
+    /// Unique operation identity.
+    pub operation_id: String,
+    /// Retry-safe idempotency key.
+    pub idempotency_key: String,
+    /// Hash of the operation payload.
+    pub payload_hash: Hash256,
+    /// Started or completed phase.
+    pub phase: QualificationOperationPhase,
+    /// Stable result, present before completion is acknowledged.
+    pub result: Option<String>,
+    /// Previous record hash.
+    pub previous_hash: Hash256,
+    /// Record hash.
+    pub record_hash: Hash256,
+}
+
+/// External anti-rollback anchor for the operation journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationJournalAnchor {
+    /// Anchor schema version.
+    pub schema_version: u32,
+    /// Highest journal generation accepted.
+    pub generation: u64,
+    /// Hash of the complete journal state.
+    pub state_hash: Hash256,
+    /// Authorization sequence covered by the journal.
+    pub authorization_sequence: u64,
+    /// Revocation epoch covered by the journal.
+    pub revocation_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct QualificationJournalDocument {
+    schema_version: u32,
+    entries: Vec<QualificationOperationRecord>,
+    state_hash: Hash256,
+}
+
+/// Durable hash-chained journal for cross-store operation intent and results.
+pub struct QualificationJournalStore {
+    path: PathBuf,
+    anchor_path: PathBuf,
+    document: QualificationJournalDocument,
+    anchor: QualificationJournalAnchor,
+}
+
+impl QualificationJournalStore {
+    /// Open and validate a journal and its external anti-rollback anchor.
+    pub fn open(
+        path: impl Into<PathBuf>,
+        anchor_path: impl Into<PathBuf>,
+        authorization_sequence: u64,
+        revocation_epoch: u64,
+    ) -> Result<Self, SubstrateError> {
+        let path = path.into();
+        let anchor_path = anchor_path.into();
+        let document = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                QualificationJournalDocument {
+                    schema_version: JOURNAL_SCHEMA_VERSION,
+                    entries: Vec::new(),
+                    state_hash: journal_state_hash(&[])?,
+                }
+            }
+            Err(source) => return Err(SubstrateError::Io { path, source }),
+        };
+        validate_journal(&document)?;
+        let anchor = match fs::read(&anchor_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                QualificationJournalAnchor {
+                    schema_version: JOURNAL_SCHEMA_VERSION,
+                    generation: 0,
+                    state_hash: journal_state_hash(&[])?,
+                    authorization_sequence,
+                    revocation_epoch,
+                }
+            }
+            Err(source) => {
+                return Err(SubstrateError::Io {
+                    path: anchor_path,
+                    source,
+                })
+            }
+        };
+        if anchor.schema_version != JOURNAL_SCHEMA_VERSION
+            || anchor.generation != document.entries.len() as u64
+            || anchor.state_hash != document.state_hash
+            || anchor.authorization_sequence > authorization_sequence
+            || anchor.revocation_epoch > revocation_epoch
+        {
+            return Err(SubstrateError::ApprovalRollback(
+                "qualification journal anchor is stale or inconsistent".into(),
+            ));
+        }
+        Ok(Self {
+            path,
+            anchor_path,
+            document,
+            anchor,
+        })
+    }
+
+    /// Append an operation intent, returning the prior result for a replay.
+    pub fn start(
+        &mut self,
+        operation_id: &str,
+        idempotency_key: &str,
+        payload_hash: Hash256,
+    ) -> Result<Option<String>, SubstrateError> {
+        if let Some(existing) = self
+            .document
+            .entries
+            .iter()
+            .rfind(|entry| entry.idempotency_key == idempotency_key)
+        {
+            if existing.payload_hash != payload_hash {
+                return Err(SubstrateError::ApprovalRollback(
+                    "operation idempotency key was reused with different payload".into(),
+                ));
+            }
+            return Ok(existing.result.clone());
+        }
+        let entry = self.new_entry(
+            operation_id,
+            idempotency_key,
+            payload_hash,
+            QualificationOperationPhase::Started,
+            None,
+        )?;
+        self.append(entry, 0, 0)?;
+        Ok(None)
+    }
+
+    /// Append a durable operation result before the caller acknowledges completion.
+    pub fn complete(
+        &mut self,
+        operation_id: &str,
+        idempotency_key: &str,
+        payload_hash: Hash256,
+        result: &str,
+        authorization_sequence: u64,
+        revocation_epoch: u64,
+    ) -> Result<String, SubstrateError> {
+        if let Some(existing) = self
+            .document
+            .entries
+            .iter()
+            .rfind(|entry| entry.idempotency_key == idempotency_key)
+        {
+            if existing.payload_hash != payload_hash {
+                return Err(SubstrateError::ApprovalRollback(
+                    "operation completion payload does not match intent".into(),
+                ));
+            }
+            if let Some(existing_result) = &existing.result {
+                return Ok(existing_result.clone());
+            }
+        } else {
+            return Err(SubstrateError::InvalidApprovalContract(
+                "operation result has no durable intent".into(),
+            ));
+        }
+        let entry = self.new_entry(
+            operation_id,
+            idempotency_key,
+            payload_hash,
+            QualificationOperationPhase::Completed,
+            Some(result.to_string()),
+        )?;
+        self.append(entry, authorization_sequence, revocation_epoch)?;
+        Ok(result.to_string())
+    }
+
+    /// Return the last durable result for an idempotency key.
+    pub fn result(&self, idempotency_key: &str) -> Option<&str> {
+        self.document
+            .entries
+            .iter()
+            .rfind(|entry| entry.idempotency_key == idempotency_key)
+            .and_then(|entry| entry.result.as_deref())
+    }
+
+    fn new_entry(
+        &self,
+        operation_id: &str,
+        idempotency_key: &str,
+        payload_hash: Hash256,
+        phase: QualificationOperationPhase,
+        result: Option<String>,
+    ) -> Result<QualificationOperationRecord, SubstrateError> {
+        if operation_id.trim().is_empty() || idempotency_key.trim().is_empty() {
+            return Err(SubstrateError::InvalidApprovalContract(
+                "journal operation identity is empty".into(),
+            ));
+        }
+        let generation = self.document.entries.len() as u64 + 1;
+        let previous_hash = self
+            .document
+            .entries
+            .last()
+            .map_or_else(zero_hash, |entry| entry.record_hash.clone());
+        let mut entry = QualificationOperationRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            generation,
+            operation_id: operation_id.into(),
+            idempotency_key: idempotency_key.into(),
+            payload_hash,
+            phase,
+            result,
+            previous_hash,
+            record_hash: zero_hash(),
+        };
+        entry.record_hash = record_hash(&entry)?;
+        Ok(entry)
+    }
+
+    fn append(
+        &mut self,
+        entry: QualificationOperationRecord,
+        authorization_sequence: u64,
+        revocation_epoch: u64,
+    ) -> Result<(), SubstrateError> {
+        self.document.entries.push(entry);
+        self.document.state_hash = journal_state_hash(&self.document.entries)?;
+        self.persist(authorization_sequence, revocation_epoch)
+    }
+
+    fn persist(
+        &mut self,
+        authorization_sequence: u64,
+        revocation_epoch: u64,
+    ) -> Result<(), SubstrateError> {
+        let parent = self.path.parent().ok_or_else(|| {
+            SubstrateError::InvalidApprovalContract("journal path has no parent".into())
+        })?;
+        fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let payload = serde_json::to_vec_pretty(&self.document)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+        let temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|source| SubstrateError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        let temporary_path = temporary.path().to_path_buf();
+        let mut file = temporary.as_file();
+        file.write_all(&payload)
+            .map_err(|source| SubstrateError::Io {
+                path: temporary_path.clone(),
+                source,
+            })?;
+        file.sync_all().map_err(|source| SubstrateError::Io {
+            path: temporary_path.clone(),
+            source,
+        })?;
+        temporary
+            .persist(&self.path)
+            .map_err(|error| SubstrateError::Io {
+                path: self.path.clone(),
+                source: error.error,
+            })?;
+        sync_directory(parent)?;
+        self.anchor = QualificationJournalAnchor {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            generation: self.document.entries.len() as u64,
+            state_hash: self.document.state_hash.clone(),
+            authorization_sequence: authorization_sequence.max(self.anchor.authorization_sequence),
+            revocation_epoch: revocation_epoch.max(self.anchor.revocation_epoch),
+        };
+        let anchor_payload = serde_json::to_vec_pretty(&self.anchor)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+        let anchor_tmp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|source| SubstrateError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        anchor_tmp
+            .as_file()
+            .write_all(&anchor_payload)
+            .map_err(|source| SubstrateError::Io {
+                path: anchor_tmp.path().to_path_buf(),
+                source,
+            })?;
+        anchor_tmp
+            .as_file()
+            .sync_all()
+            .map_err(|source| SubstrateError::Io {
+                path: anchor_tmp.path().to_path_buf(),
+                source,
+            })?;
+        anchor_tmp
+            .persist(&self.anchor_path)
+            .map_err(|error| SubstrateError::Io {
+                path: self.anchor_path.clone(),
+                source: error.error,
+            })?;
+        sync_directory(parent)
+    }
+}
+
+fn validate_journal(document: &QualificationJournalDocument) -> Result<(), SubstrateError> {
+    if document.schema_version != JOURNAL_SCHEMA_VERSION
+        || document.state_hash != journal_state_hash(&document.entries)?
+    {
+        return Err(SubstrateError::ApprovalRollback(
+            "qualification journal state hash is invalid".into(),
+        ));
+    }
+    let mut previous = zero_hash();
+    for (index, entry) in document.entries.iter().enumerate() {
+        if entry.schema_version != JOURNAL_SCHEMA_VERSION
+            || entry.generation != index as u64 + 1
+            || entry.previous_hash != previous
+            || record_hash(entry)? != entry.record_hash
+        {
+            return Err(SubstrateError::ApprovalRollback(
+                "qualification journal hash chain is invalid".into(),
+            ));
+        }
+        previous = entry.record_hash.clone();
+    }
+    Ok(())
+}
+
+fn record_hash(entry: &QualificationOperationRecord) -> Result<Hash256, SubstrateError> {
+    let mut value = entry.clone();
+    value.record_hash = zero_hash();
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+    Ok(crate::sha256_data(&bytes))
+}
+
+fn journal_state_hash(entries: &[QualificationOperationRecord]) -> Result<Hash256, SubstrateError> {
+    let bytes = serde_json::to_vec(entries)
+        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+    Ok(crate::sha256_data(&bytes))
+}
+
+fn zero_hash() -> Hash256 {
+    Hash256("0".repeat(64))
+}
+
+fn sync_directory(path: &Path) -> Result<(), SubstrateError> {
+    let directory =
+        OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|source| SubstrateError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    directory.sync_all().map_err(|source| SubstrateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
 
 /// Inputs validated before a qualification transaction can reserve resources.
 pub struct QualificationTransactionInput {
@@ -127,8 +508,8 @@ impl QualificationTransaction {
         authorization: &RuntimeQualificationAuthorization,
         anchor: &QualificationReceiptAnchor,
     ) -> Result<(), SubstrateError> {
-        if self.state != QualificationTransactionState::Verified
-            && self.state != QualificationTransactionState::LeaseBound
+        if self.state != QualificationTransactionState::SimulationVerified
+            && self.state != QualificationTransactionState::SimulationLeaseBound
         {
             return Err(SubstrateError::InvalidApprovalContract(
                 "result receipt is not permitted in the current transaction state".into(),
@@ -143,12 +524,18 @@ impl QualificationTransaction {
         quarantine_root: impl AsRef<Path>,
         reason: impl Into<String>,
     ) -> Result<bool, SubstrateError> {
-        if self.state == QualificationTransactionState::RolledBack {
+        if matches!(
+            self.state,
+            QualificationTransactionState::Released
+                | QualificationTransactionState::Revoked
+                | QualificationTransactionState::Expired
+                | QualificationTransactionState::QuarantineFailed
+        ) {
             return Ok(false);
         }
         validate_qualification_transition(
             Some(self.state),
-            QualificationTransactionState::RolledBack,
+            QualificationTransactionState::Revoked,
         )?;
         let quarantine_root = quarantine_root.as_ref().join(&self.transaction_id);
         fs::create_dir_all(&quarantine_root).map_err(|source| SubstrateError::Io {
@@ -171,7 +558,7 @@ impl QualificationTransaction {
             quarantined_paths.push(destination);
         }
         let prior_state = self.state;
-        self.state = QualificationTransactionState::RolledBack;
+        self.state = QualificationTransactionState::Revoked;
         self.failure = Some(QualificationFailureRecord {
             transaction_id: self.transaction_id.clone(),
             prior_state,
@@ -191,8 +578,9 @@ pub fn recover_qualification_transaction(
         transaction.state,
         QualificationTransactionState::Reserved
             | QualificationTransactionState::AuthorizationBound
-            | QualificationTransactionState::Launching
-            | QualificationTransactionState::Verified
+            | QualificationTransactionState::LaunchPending
+            | QualificationTransactionState::SimulationVerified
+            | QualificationTransactionState::SimulationLeaseBound
     ) {
         return transaction.rollback(
             quarantine_root,
@@ -224,7 +612,7 @@ mod tests {
                 launch_hash: Hash256("b".repeat(64)),
             },
             loader_closure_hash: Hash256("c".repeat(64)),
-            state: QualificationTransactionState::Launching,
+            state: QualificationTransactionState::LaunchPending,
             failure: None,
             receipt_paths: vec![receipt.clone()],
         };
@@ -262,13 +650,47 @@ mod tests {
                 launch_hash: Hash256("b".repeat(64)),
             },
             loader_closure_hash: Hash256("c".repeat(64)),
-            state: QualificationTransactionState::Verified,
+            state: QualificationTransactionState::SimulationVerified,
             failure: None,
             receipt_paths: Vec::new(),
         };
         assert!(
             recover_qualification_transaction(&mut transaction, directory.path()).expect("recover")
         );
-        assert_eq!(transaction.state, QualificationTransactionState::RolledBack);
+        assert_eq!(transaction.state, QualificationTransactionState::Revoked);
+    }
+
+    #[test]
+    fn journal_replays_completed_operations_and_rejects_corruption_or_rollback() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let journal_path = directory.path().join("journal.json");
+        let anchor_path = directory.path().join("journal.anchor.json");
+        let payload_hash = Hash256("a".repeat(64));
+        let mut journal =
+            QualificationJournalStore::open(&journal_path, &anchor_path, 7, 3).expect("open");
+        assert_eq!(
+            journal
+                .start("op-1", "key-1", payload_hash.clone())
+                .expect("start"),
+            None
+        );
+        assert_eq!(
+            journal
+                .complete("op-1", "key-1", payload_hash.clone(), "released", 7, 3)
+                .expect("complete"),
+            "released"
+        );
+        drop(journal);
+        let mut recovered =
+            QualificationJournalStore::open(&journal_path, &anchor_path, 7, 3).expect("recover");
+        assert_eq!(
+            recovered
+                .start("op-1", "key-1", payload_hash.clone())
+                .expect("replay"),
+            Some("released".into())
+        );
+        assert!(QualificationJournalStore::open(&journal_path, &anchor_path, 6, 3).is_err());
+        fs::write(&journal_path, b"corrupt").expect("corrupt");
+        assert!(QualificationJournalStore::open(&journal_path, &anchor_path, 7, 3).is_err());
     }
 }
