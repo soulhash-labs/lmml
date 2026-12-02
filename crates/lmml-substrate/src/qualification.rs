@@ -43,6 +43,82 @@ pub struct QualificationReceiptPolicy {
     pub required_receipts: BTreeSet<QualificationReceiptKind>,
     /// Trust-root key authorized to sign the evidence.
     pub signing_key_id: String,
+    /// Required receipt schema versions by receipt class.
+    pub required_schema_versions: BTreeSet<u32>,
+    /// Immutable root for signed result receipts.
+    pub storage_root: PathBuf,
+    /// Authorization sequence all result receipts must share.
+    pub shared_authorization_sequence: u64,
+}
+
+/// One resolved dynamic-loader dependency bound to a path and digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoaderLibraryEvidence {
+    /// Canonical path returned by the loader inspection.
+    pub path: PathBuf,
+    /// SHA-256 of the resolved library bytes.
+    pub sha256: Hash256,
+    /// Loader evidence source, such as `ldd`.
+    pub source: String,
+}
+
+/// Model facts required for compatibility admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationModelCompatibility {
+    /// Hash of the actual architecture fingerprint.
+    pub architecture_fingerprint_hash: Hash256,
+    /// Hash of parsed GGUF metadata.
+    pub gguf_metadata_hash: Hash256,
+    /// Canonical tokenizer manifest hash.
+    pub tokenizer_hash: Hash256,
+    /// Special-token identity hash.
+    pub special_tokens_hash: Hash256,
+    /// Source used to establish the measured context limit.
+    pub context_limit_source: String,
+}
+
+/// Freshness-bound hardware evidence for one controlled run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationHardwareEvidence {
+    /// Stable hardware fingerprint.
+    pub fingerprint_hash: Hash256,
+    /// RFC3339 probe timestamp.
+    pub probed_at: String,
+    /// Maximum age accepted at launch.
+    pub max_age_seconds: u64,
+    /// Driver/runtime identity used by the probe.
+    pub driver_runtime_hash: Hash256,
+}
+
+/// Typed policy reference used by the runtime boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationPolicyReference {
+    /// Versioned policy identifier.
+    pub policy_id: String,
+    /// Immutable policy content hash.
+    pub policy_hash: Hash256,
+}
+
+/// Secret-handling policy for captured runtime inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationSecretPolicy {
+    /// Versioned policy reference.
+    pub policy: QualificationPolicyReference,
+    /// Hash of the allowlisted environment-key policy, never secret values.
+    pub environment_policy_hash: Hash256,
+    /// Indicates that argv/template/environment scans are mandatory.
+    pub reject_secret_material: bool,
+}
+
+/// Optional CMIO binding for a scheduled qualification request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationCmioBinding {
+    /// Placement plan selected by CMIO.
+    pub placement_plan_id: String,
+    /// Atomic reservation held for the run.
+    pub reservation_id: String,
+    /// Signed resource-admission receipt identity.
+    pub resource_admission_receipt_id: String,
 }
 
 /// Signed authorization for a single controlled runtime qualification.
@@ -80,6 +156,30 @@ pub struct RuntimeQualificationAuthorization {
     pub issued_at: String,
     /// Ed25519 signature over the domain-separated authorization payload.
     pub signature_hex: String,
+    /// Signature algorithm identifier.
+    pub signing_algorithm: String,
+    /// Immutable public-key fingerprint.
+    pub public_key_fingerprint: Hash256,
+    /// Hash of the canonical unsigned, domain-separated payload.
+    pub canonical_payload_hash: Hash256,
+    /// Complete resolved loader closure.
+    pub loader_closure: Vec<LoaderLibraryEvidence>,
+    /// Model compatibility identity.
+    pub model_compatibility: QualificationModelCompatibility,
+    /// Freshness-bound hardware evidence.
+    pub hardware: QualificationHardwareEvidence,
+    /// Secret exclusion requirements.
+    pub secret_policy: QualificationSecretPolicy,
+    /// Versioned cancellation policy.
+    pub cancellation_policy: QualificationPolicyReference,
+    /// Versioned shutdown policy.
+    pub shutdown_policy: QualificationPolicyReference,
+    /// Versioned authentication policy.
+    pub authentication_policy: QualificationPolicyReference,
+    /// Versioned MoE placement policy.
+    pub moe_placement_policy: QualificationPolicyReference,
+    /// CMIO binding, mandatory when scheduling is requested.
+    pub cmio: Option<QualificationCmioBinding>,
 }
 
 /// Validate that an authorization names the exact imported substrate and artifact.
@@ -134,6 +234,10 @@ pub fn sign_runtime_qualification_authorization(
     validate_authorization_fields(authorization)?;
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key)
         .map_err(|_| SubstrateError::InvalidApprovalContract("invalid signing key".into()))?;
+    let mut unsigned = authorization.clone();
+    unsigned.signature_hex.clear();
+    unsigned.canonical_payload_hash = zero_hash();
+    authorization.canonical_payload_hash = crate::sha256_data(&authorization_payload(&unsigned)?);
     authorization.signature_hex =
         hex_encode(pair.sign(&authorization_payload(authorization)?).as_ref());
     Ok(())
@@ -149,6 +253,19 @@ pub fn verify_runtime_qualification_authorization(
     if authorization.signature_hex.is_empty()
         || authorization.signing_key_id != trust_root.key_id
         || authorization.receipt_policy.signing_key_id != trust_root.key_id
+    {
+        return Err(SubstrateError::ApprovalSignatureInvalid);
+    }
+    if authorization.public_key_fingerprint
+        != crate::sha256_data(trust_root.public_key_hex.as_bytes())
+    {
+        return Err(SubstrateError::ApprovalSignatureInvalid);
+    }
+    let mut unsigned = authorization.clone();
+    unsigned.signature_hex.clear();
+    unsigned.canonical_payload_hash = zero_hash();
+    if authorization.canonical_payload_hash
+        != crate::sha256_data(&authorization_payload(&unsigned)?)
     {
         return Err(SubstrateError::ApprovalSignatureInvalid);
     }
@@ -216,6 +333,48 @@ fn validate_authorization_fields(
             .trim()
             .is_empty()
         || authorization.receipt_policy.required_receipts.is_empty()
+        || authorization
+            .receipt_policy
+            .required_schema_versions
+            .is_empty()
+        || authorization
+            .receipt_policy
+            .storage_root
+            .as_os_str()
+            .is_empty()
+        || authorization.receipt_policy.shared_authorization_sequence != authorization.sequence
+        || authorization.signing_algorithm != "ed25519"
+        || authorization.loader_closure.is_empty()
+        || authorization
+            .model_compatibility
+            .context_limit_source
+            .trim()
+            .is_empty()
+        || authorization.hardware.probed_at.trim().is_empty()
+        || authorization.hardware.max_age_seconds == 0
+        || !authorization.secret_policy.reject_secret_material
+        || authorization
+            .secret_policy
+            .policy
+            .policy_id
+            .trim()
+            .is_empty()
+        || authorization
+            .cancellation_policy
+            .policy_id
+            .trim()
+            .is_empty()
+        || authorization.shutdown_policy.policy_id.trim().is_empty()
+        || authorization
+            .authentication_policy
+            .policy_id
+            .trim()
+            .is_empty()
+        || authorization
+            .moe_placement_policy
+            .policy_id
+            .trim()
+            .is_empty()
         || authorization.issued_at.trim().is_empty()
     {
         return Err(SubstrateError::InvalidApprovalContract(
@@ -223,6 +382,10 @@ fn validate_authorization_fields(
         ));
     }
     Ok(())
+}
+
+fn zero_hash() -> Hash256 {
+    Hash256("0".repeat(64))
 }
 
 fn authorization_payload(
@@ -286,12 +449,56 @@ mod tests {
                 policy_id: "controlled-runtime-v1".into(),
                 required_receipts,
                 signing_key_id: key_id.into(),
+                required_schema_versions: [SCHEMA_VERSION].into_iter().collect(),
+                storage_root: PathBuf::from("/var/lib/lmml/qualification-receipts"),
+                shared_authorization_sequence: 1,
             },
             reviewer_id: "operator".into(),
             signing_key_id: key_id.into(),
             sequence: 1,
             issued_at: "2026-12-02T00:00:00Z".into(),
             signature_hex: String::new(),
+            signing_algorithm: "ed25519".into(),
+            public_key_fingerprint: Hash256::parse("e".repeat(64)).expect("hash"),
+            canonical_payload_hash: zero_hash(),
+            loader_closure: vec![LoaderLibraryEvidence {
+                path: PathBuf::from("/usr/lib/libc.so.6"),
+                sha256: Hash256::parse("f".repeat(64)).expect("hash"),
+                source: "ldd".into(),
+            }],
+            model_compatibility: QualificationModelCompatibility {
+                architecture_fingerprint_hash: Hash256::parse("1".repeat(64)).expect("hash"),
+                gguf_metadata_hash: Hash256::parse("2".repeat(64)).expect("hash"),
+                tokenizer_hash: Hash256::parse("c".repeat(64)).expect("hash"),
+                special_tokens_hash: Hash256::parse("3".repeat(64)).expect("hash"),
+                context_limit_source: "model metadata".into(),
+            },
+            hardware: QualificationHardwareEvidence {
+                fingerprint_hash: Hash256::parse("4".repeat(64)).expect("hash"),
+                probed_at: "2026-12-02T00:00:00Z".into(),
+                max_age_seconds: 3600,
+                driver_runtime_hash: Hash256::parse("5".repeat(64)).expect("hash"),
+            },
+            secret_policy: QualificationSecretPolicy {
+                policy: QualificationPolicyReference {
+                    policy_id: "secret-exclusion-v1".into(),
+                    policy_hash: Hash256::parse("6".repeat(64)).expect("hash"),
+                },
+                environment_policy_hash: Hash256::parse("7".repeat(64)).expect("hash"),
+                reject_secret_material: true,
+            },
+            cancellation_policy: policy("cancellation-v1"),
+            shutdown_policy: policy("shutdown-v1"),
+            authentication_policy: policy("authentication-v1"),
+            moe_placement_policy: policy("moe-placement-v1"),
+            cmio: None,
+        }
+    }
+
+    fn policy(policy_id: &str) -> QualificationPolicyReference {
+        QualificationPolicyReference {
+            policy_id: policy_id.into(),
+            policy_hash: Hash256::parse("8".repeat(64)).expect("hash"),
         }
     }
 
@@ -300,6 +507,7 @@ mod tests {
         let (root, private_key) =
             crate::generate_approval_trust_root("qualification-key").expect("root");
         let mut authorization = authorization(&root.key_id);
+        authorization.public_key_fingerprint = crate::sha256_data(root.public_key_hex.as_bytes());
         sign_runtime_qualification_authorization(&mut authorization, &private_key).expect("sign");
         verify_runtime_qualification_authorization(&authorization, &root).expect("verify");
 
