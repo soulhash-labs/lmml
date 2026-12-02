@@ -602,6 +602,8 @@ fn runtime_lease_uses_exact_admitted_artifact_hash() {
         purpose: "baseline".into(),
         representation_preference: vec![ModelRepresentation::Gguf],
         required_capabilities: vec![RuntimeCapability::TextGeneration],
+        placement_plan_id: None,
+        reservation_id: None,
     };
     let expected_runtime_hash = runtime_manifest_hash(&runtime).expect("runtime hash");
 
@@ -615,6 +617,32 @@ fn runtime_lease_uses_exact_admitted_artifact_hash() {
     assert_eq!(lease.artifact_hash, artifact.artifact.artifact_hash);
     assert_eq!(lease.artifact_id, artifact.artifact.artifact_id);
     assert_eq!(lease.runtime_manifest_hash, expected_runtime_hash);
+}
+
+#[test]
+fn cmio_lease_binding_requires_plan_and_reservation_together() {
+    let mut lease = ModelLease {
+        lease_id: "lease-1".into(),
+        model_lineage_id: "qwen38-27b".into(),
+        artifact_id: "artifact-1".into(),
+        runtime_id: "runtime-1".into(),
+        runtime_manifest_hash: hash('a'),
+        endpoint: "http://127.0.0.1:1200".into(),
+        manifest_hash: hash('b'),
+        artifact_hash: hash('c'),
+        capabilities: vec![RuntimeCapability::TextGeneration],
+        placement_plan_id: Some("plan-1".into()),
+        reservation_id: None,
+    };
+    let payload = serde_json::to_string(&lease).expect("lease JSON");
+    assert!(matches!(
+        parse_model_lease_json(&payload),
+        Err(SubstrateError::InvalidLifecycleManifest(message))
+            if message.contains("both placement plan and reservation")
+    ));
+    lease.reservation_id = Some("reservation-1".into());
+    let payload = serde_json::to_string(&lease).expect("lease JSON");
+    assert!(parse_model_lease_json(&payload).is_ok());
 }
 
 #[test]
@@ -690,6 +718,8 @@ fn runtime_lease_rejects_runtime_artifact_metadata_mismatch() {
         purpose: "agent".into(),
         representation_preference: vec![ModelRepresentation::Gguf],
         required_capabilities: vec![RuntimeCapability::TextGeneration],
+        placement_plan_id: None,
+        reservation_id: None,
     };
 
     assert!(matches!(

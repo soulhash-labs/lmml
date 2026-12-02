@@ -273,6 +273,12 @@ enum RuntimeCommand {
         /// Stable lease identifier.
         #[arg(long)]
         lease_id: String,
+        /// CMIO placement plan identifier used for this lease.
+        #[arg(long)]
+        placement_plan_id: Option<String>,
+        /// CMIO reservation identifier held for this lease.
+        #[arg(long)]
+        reservation_id: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -834,10 +840,20 @@ async fn run_runtime(command: RuntimeCommand) -> i32 {
             purpose,
             capability,
             lease_id,
+            placement_plan_id,
+            reservation_id,
             json,
         } => {
-            lifecycle_runtime_cli::request(&lineage_id, &purpose, &capability, &lease_id, json)
-                .await
+            lifecycle_runtime_cli::request(
+                &lineage_id,
+                &purpose,
+                &capability,
+                &lease_id,
+                placement_plan_id.as_deref(),
+                reservation_id.as_deref(),
+                json,
+            )
+            .await
         }
         RuntimeCommand::Inspect { manifest, json } => {
             lifecycle_runtime_cli::inspect(&manifest, json)

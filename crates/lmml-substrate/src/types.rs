@@ -320,6 +320,12 @@ pub struct ModelRequest {
     pub representation_preference: Vec<ModelRepresentation>,
     /// Capabilities that the selected runtime must provide.
     pub required_capabilities: Vec<RuntimeCapability>,
+    /// CMIO placement plan bound to this request, when resource planning was used.
+    #[serde(default)]
+    pub placement_plan_id: Option<String>,
+    /// Atomic CMIO reservation bound to this request, when resources were reserved.
+    #[serde(default)]
+    pub reservation_id: Option<String>,
 }
 
 /// The exact artifact and runtime granted for a model request.
@@ -343,6 +349,12 @@ pub struct ModelLease {
     pub artifact_hash: Hash256,
     /// Capabilities actually granted.
     pub capabilities: Vec<RuntimeCapability>,
+    /// CMIO placement plan that authorized this lease, when present.
+    #[serde(default)]
+    pub placement_plan_id: Option<String>,
+    /// CMIO reservation held for this lease, when present.
+    #[serde(default)]
+    pub reservation_id: Option<String>,
 }
 
 /// Runtime facts recorded when an exact artifact is launched.

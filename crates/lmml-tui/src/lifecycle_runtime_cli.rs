@@ -153,6 +153,8 @@ pub(crate) async fn request(
     purpose: &str,
     capabilities: &[CapabilityArg],
     lease_id: &str,
+    placement_plan_id: Option<&str>,
+    reservation_id: Option<&str>,
     json: bool,
 ) -> i32 {
     let data_root = managed_data_root();
@@ -161,6 +163,8 @@ pub(crate) async fn request(
         purpose: purpose.to_string(),
         representation_preference: vec![lmml_substrate::ModelRepresentation::Gguf],
         required_capabilities: capabilities.iter().copied().map(Into::into).collect(),
+        placement_plan_id: placement_plan_id.map(str::to_string),
+        reservation_id: reservation_id.map(str::to_string),
     };
     let artifacts =
         match lmml_substrate::load_artifact_manifests(data_root.join("lmml/models/artifacts")) {

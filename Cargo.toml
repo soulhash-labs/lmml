@@ -12,6 +12,7 @@ members = [
     "crates/lmml-substrate",
     "crates/lmml-gateway",
     "crates/lmml-sidecar",
+    "crates/lmml-cmio",
     "crates/lmml-tui",
 ]
 default-members = ["crates/lmml-tui"]

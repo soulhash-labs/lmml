@@ -1072,6 +1072,8 @@ mod tests {
             manifest_hash: canonical_hash.clone(),
             artifact_hash: artifact_hash.clone(),
             capabilities: vec![RuntimeCapability::TextGeneration],
+            placement_plan_id: Some("plan-1".into()),
+            reservation_id: Some("reservation-1".into()),
         };
         assert_eq!(lease.manifest_hash, canonical_hash);
         assert_eq!(lease.artifact_hash, artifact_hash);

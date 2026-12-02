@@ -285,6 +285,8 @@ pub fn issue_model_lease(
         manifest_hash: artifact.source_hashes[0].clone(),
         artifact_hash: artifact.artifact.artifact_hash.clone(),
         capabilities: request.required_capabilities.clone(),
+        placement_plan_id: request.placement_plan_id.clone(),
+        reservation_id: request.reservation_id.clone(),
     };
     validate_model_lease(&lease)?;
     Ok(lease)
@@ -699,6 +701,11 @@ fn validate_model_lease(lease: &ModelLease) -> Result<(), SubstrateError> {
     if lease.endpoint.trim().is_empty() || lease.capabilities.is_empty() {
         return Err(SubstrateError::InvalidLifecycleManifest(
             "model lease requires endpoint and capabilities".to_string(),
+        ));
+    }
+    if lease.placement_plan_id.is_some() != lease.reservation_id.is_some() {
+        return Err(SubstrateError::InvalidLifecycleManifest(
+            "CMIO lease binding requires both placement plan and reservation IDs".to_string(),
         ));
     }
     Ok(())
