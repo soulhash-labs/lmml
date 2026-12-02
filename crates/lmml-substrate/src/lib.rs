@@ -17,6 +17,7 @@ mod adapter;
 mod approval;
 mod lifecycle;
 mod qualification;
+mod qualification_tx;
 mod runtime_inputs;
 mod storage;
 mod types;
@@ -25,6 +26,7 @@ pub use adapter::*;
 pub use approval::*;
 pub use lifecycle::*;
 pub use qualification::*;
+pub use qualification_tx::*;
 pub use runtime_inputs::*;
 pub use storage::{
     append_artifact_manifest, append_gguf_candidate_manifest, manifest_json,
