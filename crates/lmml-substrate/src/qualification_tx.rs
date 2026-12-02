@@ -571,7 +571,7 @@ fn sync_directory(path: &Path) -> Result<(), SubstrateError> {
 }
 
 /// Inputs validated before a qualification transaction can reserve resources.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QualificationTransactionInput {
     /// Signed authorization for this exact run.
     pub authorization: RuntimeQualificationAuthorization,
@@ -589,6 +589,90 @@ pub struct QualificationTransactionInput {
     pub reservation_id: String,
     /// Receipt files to quarantine if the transaction fails.
     pub receipt_paths: Vec<PathBuf>,
+}
+
+/// Explicit operator authorization to cross from preflight into serving.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationOperatorActivation {
+    /// Unique activation record identity.
+    pub activation_id: String,
+    /// Human or service identity that approved the run.
+    pub operator_id: String,
+    /// RFC3339 activation timestamp.
+    pub activated_at: String,
+    /// Package hash approved by the operator.
+    pub package_hash: Hash256,
+    /// Authorization identity approved by the operator.
+    pub authorization_id: String,
+    /// Authorization sequence approved by the operator.
+    pub authorization_sequence: u64,
+    /// Signing algorithm used by the protected operator workflow.
+    pub signing_algorithm: String,
+    /// Detached activation signature.
+    pub signature_hex: String,
+}
+
+/// Complete static qualification package assembled before launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationPackage {
+    /// Package schema version.
+    pub schema_version: u32,
+    /// Stable package identity.
+    pub package_id: String,
+    /// Hash of the canonical package payload excluding this field.
+    pub package_hash: Hash256,
+    /// All authorization, snapshot, loader, secret, and CMIO inputs.
+    pub input: QualificationTransactionInput,
+    /// Optional explicit activation. Preflight can inspect an assembled package
+    /// without it; serving admission requires it.
+    pub activation: Option<QualificationOperatorActivation>,
+}
+
+impl QualificationPackage {
+    /// Compute the canonical content hash for this package.
+    pub fn content_hash(&self) -> Result<Hash256, SubstrateError> {
+        let mut unsigned = self.clone();
+        unsigned.package_hash = zero_hash();
+        let payload = serde_json::to_vec(&unsigned)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+        Ok(crate::sha256_data(&payload))
+    }
+
+    /// Validate the package without probing hardware or launching a process.
+    pub fn validate_preflight(&self, require_activation: bool) -> Result<(), SubstrateError> {
+        if self.schema_version != crate::SCHEMA_VERSION
+            || self.package_id.trim().is_empty()
+            || self.package_hash == zero_hash()
+            || self.package_hash != self.content_hash()?
+        {
+            return Err(SubstrateError::InvalidApprovalContract(
+                "qualification package identity is invalid".into(),
+            ));
+        }
+        validate_qualification_inputs(&self.input)?;
+        match (&self.activation, require_activation) {
+            (None, true) => Err(SubstrateError::InvalidApprovalContract(
+                "operator activation is required".into(),
+            )),
+            (Some(activation), _) => {
+                if activation.activation_id.trim().is_empty()
+                    || activation.operator_id.trim().is_empty()
+                    || activation.activated_at.trim().is_empty()
+                    || activation.package_hash != self.package_hash
+                    || activation.authorization_id != self.input.authorization.authorization_id
+                    || activation.authorization_sequence != self.input.authorization.sequence
+                    || activation.signing_algorithm != "ed25519"
+                    || activation.signature_hex.trim().is_empty()
+                {
+                    return Err(SubstrateError::InvalidApprovalContract(
+                        "operator activation does not match qualification package".into(),
+                    ));
+                }
+                Ok(())
+            }
+            (None, false) => Ok(()),
+        }
+    }
 }
 
 /// Auditable failure record emitted when a transaction rolls back.

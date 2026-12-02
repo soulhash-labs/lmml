@@ -213,6 +213,18 @@ pub(crate) enum ModelCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Validate a complete qualification package without probing or launching.
+    QualificationPreflight {
+        /// Versioned qualification package JSON.
+        #[arg(long)]
+        package: PathBuf,
+        /// Require an explicit operator activation record.
+        #[arg(long)]
+        require_activation: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Execute the complete launch-free qualification lifecycle from a JSON input.
     QualificationSimulate {
         /// JSON qualification transaction input.
@@ -605,6 +617,11 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
             revocation_epoch,
             json,
         ),
+        ModelCommand::QualificationPreflight {
+            package,
+            require_activation,
+            json,
+        } => qualification_preflight(&package, require_activation, json),
         ModelCommand::QualificationSimulate {
             input,
             transaction_id,
@@ -1343,6 +1360,37 @@ fn qualification_status(
             }
             None => println!("transaction: not found"),
         }
+    }
+    0
+}
+
+fn qualification_preflight(package_path: &Path, require_activation: bool, json: bool) -> i32 {
+    let package: lmml_substrate::QualificationPackage = match read_json(package_path) {
+        Ok(package) => package,
+        Err(error) => return model_cli_error("qualification package", error),
+    };
+    if let Err(error) = package.validate_preflight(require_activation) {
+        return model_cli_error("qualification preflight", error);
+    }
+    let output = serde_json::json!({
+        "preflight": "passed",
+        "launch_free": true,
+        "hardware_probe": "deferred",
+        "process_launch": "deferred",
+        "package_id": package.package_id,
+        "package_hash": package.package_hash,
+        "operator_activation": package.activation.is_some(),
+    });
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).expect("qualification preflight serialization")
+        );
+    } else {
+        println!("qualification preflight: passed");
+        println!("package: {}", output["package_id"]);
+        println!("launch: deferred");
+        println!("hardware probe: deferred");
     }
     0
 }
