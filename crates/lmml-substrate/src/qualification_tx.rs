@@ -639,11 +639,7 @@ impl QualificationTransaction {
                 "qualification transaction identity is empty".into(),
             ));
         }
-        verify_runtime_qualification_authorization(&input.authorization, &input.trust_root)?;
-        crate::validate_qualification_replay(&input.authorization, &input.replay_anchor)?;
-        validate_qualification_snapshot(&input.snapshot)?;
-        let loader_hash = loader_closure_hash(&input.loader_closure)?;
-        validate_secret_scan(&input.secret_scan)?;
+        let loader_hash = validate_qualification_inputs(&input)?;
         if input
             .receipt_paths
             .iter()
@@ -739,6 +735,51 @@ impl QualificationTransaction {
         });
         Ok(true)
     }
+}
+
+/// Validate and cross-bind all launch-free qualification inputs.
+///
+/// This performs contract validation only. It does not probe hardware, inspect
+/// a live process, activate a gateway, or issue a runtime lease.
+pub fn validate_qualification_inputs(
+    input: &QualificationTransactionInput,
+) -> Result<Hash256, SubstrateError> {
+    verify_runtime_qualification_authorization(&input.authorization, &input.trust_root)?;
+    crate::validate_qualification_replay(&input.authorization, &input.replay_anchor)?;
+    validate_qualification_snapshot(&input.snapshot)?;
+    let loader_hash = loader_closure_hash(&input.loader_closure)?;
+    let authorized_loader_hash = loader_closure_hash(&input.authorization.loader_closure)?;
+    if loader_hash != authorized_loader_hash {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification loader closure does not match authorization".into(),
+        ));
+    }
+    validate_secret_scan(&input.secret_scan)?;
+    if input.secret_scan.policy != input.authorization.secret_policy.policy {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification secret scan policy does not match authorization".into(),
+        ));
+    }
+    if let Some(cmio) = &input.authorization.cmio {
+        if cmio.placement_plan_id.trim().is_empty()
+            || cmio.resource_admission_receipt_id.trim().is_empty()
+            || cmio.reservation_id != input.reservation_id
+        {
+            return Err(SubstrateError::InvalidApprovalContract(
+                "qualification CMIO binding does not match reservation".into(),
+            ));
+        }
+    }
+    if input
+        .receipt_paths
+        .iter()
+        .any(|path| path.as_os_str().is_empty())
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification receipt path is empty".into(),
+        ));
+    }
+    Ok(loader_hash)
 }
 
 /// Recover a persisted transaction without treating it as launchable.
