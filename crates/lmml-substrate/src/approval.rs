@@ -475,11 +475,12 @@ pub fn publish_deployment_snapshot(
     let mut files = Vec::with_capacity(inputs.len());
     for input in inputs {
         validate_relative_path(&input.relative_path)?;
-        let metadata = fs::metadata(&input.source).map_err(|source| SubstrateError::Io {
-            path: input.source.clone(),
-            source,
-        })?;
-        if !metadata.is_file() {
+        let metadata =
+            fs::symlink_metadata(&input.source).map_err(|source| SubstrateError::Io {
+                path: input.source.clone(),
+                source,
+            })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(SubstrateError::InvalidApprovalContract(format!(
                 "snapshot source is not a regular file: {}",
                 input.source.display()
@@ -516,19 +517,16 @@ pub fn publish_deployment_snapshot(
         verify_snapshot(&snapshot_root, &identities)?;
         return Ok((snapshot_root, snapshot_hash, identities));
     }
-    let temporary = root.join(format!(".{}.tmp-{}", snapshot_hash, std::process::id()));
-    if temporary.exists() {
-        fs::remove_dir_all(&temporary).map_err(|source| SubstrateError::Io {
-            path: temporary.clone(),
+    let temporary = tempfile::Builder::new()
+        .prefix(&format!(".{snapshot_hash}.tmp-"))
+        .tempdir_in(root)
+        .map_err(|source| SubstrateError::Io {
+            path: root.to_path_buf(),
             source,
         })?;
-    }
-    fs::create_dir_all(&temporary).map_err(|source| SubstrateError::Io {
-        path: temporary.clone(),
-        source,
-    })?;
+    let temporary_path = temporary.path().to_path_buf();
     for (input, expected_hash, expected_size) in files {
-        let destination = temporary.join(&input.relative_path);
+        let destination = temporary_path.join(&input.relative_path);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
                 path: parent.to_path_buf(),
@@ -544,7 +542,6 @@ pub fn publish_deployment_snapshot(
             source,
         })?;
         if copied_metadata.len() != expected_size || sha256_file(&destination)? != expected_hash {
-            let _ = fs::remove_dir_all(&temporary);
             return Err(SubstrateError::ApprovalRollback(format!(
                 "snapshot source changed while copying {}",
                 input.source.display()
@@ -552,22 +549,30 @@ pub fn publish_deployment_snapshot(
         }
         make_read_only(&destination)?;
     }
-    make_read_only(&temporary)?;
-    match fs::rename(&temporary, &snapshot_root) {
-        Ok(()) => Ok((snapshot_root, snapshot_hash, identities)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_dir_all(&temporary);
+    make_read_only(&temporary_path)?;
+    match fs::rename(&temporary_path, &snapshot_root) {
+        Ok(()) => {
+            std::mem::forget(temporary);
             verify_snapshot(&snapshot_root, &identities)?;
             Ok((snapshot_root, snapshot_hash, identities))
         }
-        Err(source) => {
-            let _ = fs::remove_dir_all(&temporary);
-            Err(SubstrateError::Io {
-                path: snapshot_root,
-                source,
-            })
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            verify_snapshot(&snapshot_root, &identities)?;
+            Ok((snapshot_root, snapshot_hash, identities))
         }
+        Err(source) => Err(SubstrateError::Io {
+            path: snapshot_root,
+            source,
+        }),
     }
+}
+
+/// Verify every file in a published deployment snapshot and its content hash.
+pub fn verify_published_snapshot(
+    snapshot_root: impl AsRef<Path>,
+    files: &[SnapshotFile],
+) -> Result<(), SubstrateError> {
+    verify_snapshot(snapshot_root.as_ref(), files)
 }
 
 /// Verify every file in a published deployment snapshot and its content hash.
@@ -2027,6 +2032,20 @@ mod tests {
                 .1,
             snapshot_hash
         );
+        let snapshot_file = published.join("bin/server");
+        let mut permissions = fs::metadata(&snapshot_file)
+            .expect("metadata")
+            .permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o600);
+        }
+        #[cfg(not(unix))]
+        permissions.set_readonly(false);
+        fs::set_permissions(&snapshot_file, permissions).expect("writable test fixture");
+        fs::write(&snapshot_file, b"mutated").expect("mutate snapshot");
+        assert!(verify_published_snapshot(&published, &files).is_err());
 
         let traversal = [SnapshotInput {
             source,
