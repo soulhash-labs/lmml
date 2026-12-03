@@ -326,9 +326,9 @@ pub(crate) enum ModelCommand {
     },
     /// Initialize the external activation anchor through a signed ceremony.
     QualificationActivationAnchorInitialize {
-        /// Public trust-root JSON.
+        /// Independent operator trust-root JSON that owns activation sequencing.
         #[arg(long)]
-        trust_root: PathBuf,
+        operator_trust_root: PathBuf,
         /// Protected signer reference (`fd:<n>` or explicit `file:<path>` backend).
         #[arg(long)]
         signing_key_ref: String,
@@ -807,13 +807,13 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
             json,
         }),
         ModelCommand::QualificationActivationAnchorInitialize {
-            trust_root,
+            operator_trust_root,
             signing_key_ref,
             revocation_state_hash,
             output,
             json,
         } => qualification_activation_anchor_initialize(
-            &trust_root,
+            &operator_trust_root,
             &signing_key_ref,
             &revocation_state_hash,
             &output,
@@ -2054,6 +2054,7 @@ fn qualification_activation_anchor_initialize(
         schema_version: lmml_substrate::SCHEMA_VERSION,
         signing_key_id: String::new(),
         public_key_fingerprint: lmml_substrate::sha256_data(b"uninitialized"),
+        signing_scope: "operator-activation-anchor".into(),
         trust_root_epoch: 0,
         revocation_state_hash,
         signature_hex: String::new(),

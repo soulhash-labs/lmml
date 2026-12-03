@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
 use crate::{
     validate_approval_trust_root, ArtifactManifest, Hash256, ModelRepresentation, SubstrateError,
@@ -138,6 +139,35 @@ pub fn validate_qualification_time_policy(
     if policy.policy_hash != crate::sha256_data(&payload) {
         return Err(SubstrateError::InvalidApprovalContract(
             "trusted-time policy hash is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate activation age and clock skew against a trusted observation time.
+pub fn validate_qualification_activation_time(
+    policy: &QualificationTrustedTimePolicy,
+    issued_at: &str,
+    activated_at: &str,
+    now: OffsetDateTime,
+) -> Result<(), SubstrateError> {
+    validate_qualification_time_policy(policy)?;
+    let issued = OffsetDateTime::parse(issued_at, &Rfc3339).map_err(|_| {
+        SubstrateError::InvalidApprovalContract("authorization timestamp is invalid".into())
+    })?;
+    let activated = OffsetDateTime::parse(activated_at, &Rfc3339).map_err(|_| {
+        SubstrateError::InvalidApprovalContract("activation timestamp is invalid".into())
+    })?;
+    let skew = Duration::seconds(policy.max_clock_skew_seconds as i64);
+    if activated > now + skew || issued > now + skew || activated < issued - skew {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification timestamp exceeds trusted clock-skew policy".into(),
+        ));
+    }
+    let age = now - activated;
+    if age > Duration::seconds(policy.max_activation_age_seconds as i64) {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "qualification activation exceeds trusted age policy".into(),
         ));
     }
     Ok(())
@@ -1196,6 +1226,43 @@ mod tests {
         validate_qualification_time_policy(&policy).expect("valid policy");
         policy.max_clock_skew_seconds = 0;
         assert!(validate_qualification_time_policy(&policy).is_err());
+    }
+
+    #[test]
+    fn trusted_time_rejects_future_and_expired_activation() {
+        let policy = QualificationTrustedTimePolicy {
+            schema_version: SCHEMA_VERSION,
+            policy_id: "time-v1".into(),
+            time_source: "lmml/system-clock/v1".into(),
+            max_clock_skew_seconds: 60,
+            max_activation_age_seconds: 300,
+            policy_hash: zero_hash(),
+        };
+        let mut signed_policy = policy.clone();
+        signed_policy.policy_hash =
+            crate::sha256_data(&serde_json::to_vec(&policy).expect("serialize policy"));
+        let now = OffsetDateTime::parse("2026-12-03T12:00:00Z", &Rfc3339).expect("now");
+        assert!(validate_qualification_activation_time(
+            &signed_policy,
+            "2026-12-03T11:59:00Z",
+            "2026-12-03T12:00:30Z",
+            now,
+        )
+        .is_ok());
+        assert!(validate_qualification_activation_time(
+            &signed_policy,
+            "2026-12-03T11:59:00Z",
+            "2026-12-03T12:02:00Z",
+            now,
+        )
+        .is_err());
+        assert!(validate_qualification_activation_time(
+            &signed_policy,
+            "2026-12-03T10:00:00Z",
+            "2026-12-03T10:00:00Z",
+            now,
+        )
+        .is_err());
     }
 
     #[test]

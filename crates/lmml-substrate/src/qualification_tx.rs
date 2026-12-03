@@ -12,8 +12,9 @@ use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    loader_closure_hash, validate_approval_trust_root, validate_qualification_result_header,
-    validate_qualification_snapshot, validate_qualification_transition, validate_secret_scan,
+    loader_closure_hash, validate_approval_trust_root, validate_qualification_activation_time,
+    validate_qualification_result_header, validate_qualification_snapshot,
+    validate_qualification_transition, validate_secret_scan,
     verify_runtime_qualification_authorization, ApprovalTrustRoot, Hash256, LoaderLibraryEvidence,
     QualificationAuthorizationAnchor, QualificationPolicyReference, QualificationReceiptAnchor,
     QualificationResultReceiptHeader, QualificationSecretScan, QualificationSnapshotIdentity,
@@ -677,6 +678,12 @@ pub struct QualificationActivationAnchor {
     pub trust_root_epoch: u64,
     /// Revocation state bound to the activation.
     pub revocation_state_hash: Hash256,
+    /// Operator root that owns this sequencing anchor.
+    pub signer_key_id: String,
+    /// Fingerprint of the anchor signer root.
+    pub signer_fingerprint: Hash256,
+    /// Scope authorized for anchor sequencing.
+    pub signer_scope: String,
     /// Hash of the anchor payload excluding this field.
     pub state_hash: Hash256,
 }
@@ -690,6 +697,8 @@ pub struct QualificationActivationAnchorInitialization {
     pub signing_key_id: String,
     /// Signer public-key fingerprint.
     pub public_key_fingerprint: Hash256,
+    /// Scope authorized for anchor initialization.
+    pub signing_scope: String,
     /// Trust-root epoch accepted by the ceremony.
     pub trust_root_epoch: u64,
     /// Revocation state accepted by the ceremony.
@@ -714,6 +723,7 @@ pub fn sign_qualification_activation_anchor_initialization(
     }
     initialization.signing_key_id = trust_root.key_id.clone();
     initialization.public_key_fingerprint = fingerprint;
+    initialization.signing_scope = "operator-activation-anchor".into();
     initialization.trust_root_epoch = trust_root.key_epoch;
     initialization.signature_hex.clear();
     initialization.signature_hex = hex_encode(
@@ -740,6 +750,7 @@ pub fn initialize_qualification_activation_anchor(
         || initialization.signing_key_id != trust_root.key_id
         || initialization.public_key_fingerprint
             != crate::sha256_data(trust_root.public_key_hex.as_bytes())
+        || initialization.signing_scope != "operator-activation-anchor"
         || initialization.trust_root_epoch != trust_root.key_epoch
         || initialization.revocation_state_hash == zero_hash()
         || initialization.signature_hex.trim().is_empty()
@@ -767,6 +778,9 @@ pub fn initialize_qualification_activation_anchor(
         authorization_sequence: 0,
         trust_root_epoch: initialization.trust_root_epoch,
         revocation_state_hash: initialization.revocation_state_hash.clone(),
+        signer_key_id: initialization.signing_key_id.clone(),
+        signer_fingerprint: initialization.public_key_fingerprint.clone(),
+        signer_scope: initialization.signing_scope.clone(),
         state_hash: zero_hash(),
     };
     let mut anchor = anchor;
@@ -867,6 +881,10 @@ pub fn validate_qualification_activation_anchor(
         || anchor.state_hash != anchor.content_hash()?
         || anchor.highest_sequence < activation.activation_sequence
         || anchor.package_hash != package.package_hash
+        || anchor.signer_key_id != package.operator_trust_root.key_id
+        || anchor.signer_fingerprint
+            != crate::sha256_data(package.operator_trust_root.public_key_hex.as_bytes())
+        || anchor.signer_scope != "operator-activation-anchor"
         || anchor.authorization_sequence != activation.authorization_sequence
         || anchor.trust_root_epoch != activation.trust_root_epoch
         || anchor.revocation_state_hash != activation.revocation_state_hash
@@ -933,6 +951,9 @@ pub fn store_qualification_activation_anchor(
         authorization_sequence: activation.authorization_sequence,
         trust_root_epoch: activation.trust_root_epoch,
         revocation_state_hash: activation.revocation_state_hash.clone(),
+        signer_key_id: current.signer_key_id.clone(),
+        signer_fingerprint: current.signer_fingerprint.clone(),
+        signer_scope: current.signer_scope.clone(),
         state_hash: zero_hash(),
     };
     next.state_hash = next.content_hash()?;
@@ -1130,6 +1151,12 @@ impl QualificationPackage {
                     activation,
                     self,
                     &self.operator_trust_root,
+                )?;
+                validate_qualification_activation_time(
+                    &self.trusted_time_policy,
+                    &self.input.authorization.issued_at,
+                    &activation.activated_at,
+                    time::OffsetDateTime::now_utc(),
                 )?;
                 if require_activation {
                     let Some(anchor) = activation_anchor else {
@@ -1506,6 +1533,9 @@ mod tests {
             authorization_sequence: 0,
             trust_root_epoch: 1,
             revocation_state_hash: hash.clone(),
+            signer_key_id: "operator-1".into(),
+            signer_fingerprint: hash.clone(),
+            signer_scope: "operator-activation-anchor".into(),
             state_hash: zero_hash(),
         };
         initial.state_hash = initial.content_hash().expect("initial anchor hash");
@@ -1560,6 +1590,9 @@ mod tests {
             authorization_sequence: 0,
             trust_root_epoch: 1,
             revocation_state_hash: revocation_hash.clone(),
+            signer_key_id: "operator-1".into(),
+            signer_fingerprint: revocation_hash.clone(),
+            signer_scope: "operator-activation-anchor".into(),
             state_hash: zero_hash(),
         };
         initial.state_hash = initial.content_hash().expect("initial anchor hash");
