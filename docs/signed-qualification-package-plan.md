@@ -13,7 +13,7 @@ The canonical package contains:
 QualificationPackage
 ├── schema_version
 ├── package_id
-├── package_hash
+├── package_hash (external envelope identity)
 ├── authorization
 ├── trust_root_reference
 ├── authorization_anchor
@@ -25,6 +25,12 @@ QualificationPackage
 ├── receipt_policy
 └── operator_activation
 ```
+
+`package_hash` is excluded from its own preimage. It is the SHA-256 of the
+canonical unsigned package envelope with `package_hash`, all signatures, and
+signature metadata excluded. The resulting hash is stored in the outer
+envelope and names the content-addressed directory. Signature bytes are stored
+alongside the envelope and cover their own declared payloads.
 
 The existing `QualificationTransactionInput` remains the internal validation
 input, but the persisted package should expose these bindings explicitly so an
@@ -74,8 +80,13 @@ Required fields:
 - RAM and VRAM evidence source.
 - Probe freshness policy and `max_age_seconds`.
 
-The package records the approved target. The launch path must still perform a
-fresh live probe and compare it with this binding before process creation.
+The package records signed constraints for the approved target, not fresh
+observed hardware evidence. The launch path must perform a fresh live probe and
+compare the result with these constraints before process creation.
+
+`live_hardware_evidence` is absent from the pre-launch package. LMML creates it
+at launch and binds it to the runtime/configuration receipts and activation
+transaction.
 
 ### CMIO binding
 
@@ -108,6 +119,22 @@ The package must use deterministic serialization:
 The private key must remain in a protected signing environment. LMML may load
 the public trust root and verify signatures, but must never persist or log the
 private key.
+
+### Signature envelope
+
+Each signature has its own schema version and domain-separated payload:
+
+| Signature | Domain | Covers |
+|---|---|---|
+| Runtime authorization | `lmml/qualification-authorization/v1` | Authorization fields, artifact/runtime/target bindings, policy hashes, sequence, and revocation state |
+| Operator activation | `lmml/qualification-activation/v1` | Package hash, authorization ID/sequence, activation sequence, operator, expiry, and trust/revocation epoch |
+| CMIO admission | `lmml/cmio-admission/v1` | Placement plan, reservation, resource snapshot, artifact/runtime/target hashes, and expiry |
+| Result receipt | `lmml/qualification-result/<kind>/v1` | Authorization/package IDs, observed evidence, policy, measurement provider, and receipt sequence |
+
+The package hash excludes every signature and signature metadata. Each
+signature covers canonical bytes that include the package hash or relevant
+parent identity, so signatures remain bound to the immutable envelope without
+creating a hash cycle.
 
 ## 3. Authorization layers
 
@@ -143,7 +170,8 @@ run?”
 
 1. Resolve the managed artifact and verify its immutable manifest.
 2. Resolve the canonical Safetensors lineage and tokenizer identity.
-3. Create and hash a private deployment snapshot.
+3. Create and hash a private deployment snapshot. This exact snapshot is part
+   of the signed package and must be reused during handoff.
 4. Attest the exact runtime binary, libraries, argv, and policies.
 5. Obtain the current trust root, authorization anchor, and revocation state.
 6. Obtain a CMIO admission reservation for the exact artifact/runtime/target.
@@ -160,7 +188,7 @@ verification is a later live gate.
 
 ## 5. Validation rules
 
-`qualification-preflight --require-activation` must reject the package when:
+`lmml model qualification-preflight --require-activation` must reject the package when:
 
 - Any schema, identity, signature, or required field is missing.
 - The package hash does not match its canonical payload.
@@ -171,10 +199,12 @@ verification is a later live gate.
 - Tokenizer, special tokens, architecture, or context evidence differs.
 - Runtime binary, library, loader closure, argv, policy, or snapshot hashes
   differ.
-- Secrets appear in argv, templates, environments, logs, or snapshot metadata.
-- Hardware evidence is stale or the target is not explicitly bound.
+- Secrets appear in argv, templates, environments, or snapshot metadata. Logs
+  and crash output are handled only by the mandatory runtime redacting sink.
+- Hardware target constraints are missing or invalid. Fresh live hardware
+  evidence is not part of static preflight and is generated only at handoff.
 - CMIO reservation identity, expiry, or artifact/runtime binding differs.
-- Operator activation is absent, unsigned, expired, or bound to another
+- Operator activation is absent, unsigned, expired, replayed, or bound to another
   package/authorization sequence.
 
 The validator must report a typed failure and must not probe hardware or launch
@@ -193,6 +223,7 @@ Store the package under a content-addressed root:
 Maintain protected external anchors for:
 
 - Highest authorization sequence.
+- Highest activation sequence and activation-store generation.
 - Trust-root epoch.
 - Revocation epoch and state hash.
 - Package-store generation.
@@ -204,6 +235,11 @@ creation, and reject replacement at an existing content address. Recovery must
 reject a package store restored from before a newer revocation or activation
 decision.
 
+Immediately before activation, revalidate reservation state, revocation state,
+package-store generation, authorization sequence, activation sequence, and the
+exact package and snapshot hashes. Any change invalidates the package and
+requires a new package and operator signature.
+
 ## 7. CLI and API work
 
 Add scriptable operations:
@@ -213,7 +249,7 @@ qualification package inspect --package <path> --json
 qualification package verify --package <path> --trust-root <path> --json
 qualification package assemble --manifest <path> --runtime <path> --cmio <path>
 qualification package activate --package <path> --operator-key-ref <protected-ref>
-qualification-preflight --package <path> --require-activation --json
+lmml model qualification-preflight --package <path> --require-activation --json
 ```
 
 `assemble` may create an unsigned review package. `activate` must require a
@@ -238,7 +274,8 @@ must emit only redacted diagnostics.
 - Missing activation passes inspection-only validation but fails
   `--require-activation`.
 - A valid package passes static preflight without probing hardware.
-- Static preflight never starts a process.
+- Static preflight never starts a process, probes hardware, opens a socket, or
+  contacts a gateway.
 - Activation cannot enable scheduling or Colibri by itself.
 
 ## 9. Handoff to live qualification
@@ -247,7 +284,9 @@ After a signed package passes static preflight:
 
 1. Perform the fresh hardware probe.
 2. Revalidate CMIO reservation and resource headroom.
-3. Create the immutable launch snapshot.
+3. Reuse the exact immutable package snapshot. If a new snapshot is required,
+   invalidate the package and require regeneration and re-signing before
+   proceeding.
 4. Start the attested runtime behind a blocked, authenticated gateway.
 5. Verify process identity, runtime loader closure, model identity, and direct
    backend isolation.
