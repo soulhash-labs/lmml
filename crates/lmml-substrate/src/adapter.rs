@@ -142,31 +142,32 @@ fn is_lora_tensor_name(name: &str) -> bool {
 }
 
 fn contains_non_finite(dtype: &str, bytes: &[u8]) -> Result<bool, SubstrateError> {
-    let non_finite = match dtype {
-        "F16" => bytes.chunks_exact(2).any(|value| {
-            let bits = u16::from_le_bytes([value[0], value[1]]);
-            bits & 0x7c00 == 0x7c00
-        }),
-        "BF16" => bytes.chunks_exact(2).any(|value| {
-            let bits = u16::from_le_bytes([value[0], value[1]]);
-            bits & 0x7f80 == 0x7f80
-        }),
-        "F32" => bytes
-            .chunks_exact(4)
-            .any(|value| !f32::from_le_bytes([value[0], value[1], value[2], value[3]]).is_finite()),
-        "F64" => bytes.chunks_exact(8).any(|value| {
-            !f64::from_le_bytes([
-                value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
-            ])
-            .is_finite()
-        }),
-        "BOOL" | "I8" | "U8" | "I16" | "U16" | "I32" | "U32" | "I64" | "U64" => false,
-        unsupported => {
-            return Err(SubstrateError::UnsupportedSafetensorsDtype {
-                tensor: "<finite scan>".to_string(),
-                dtype: unsupported.to_string(),
-            });
-        }
-    };
+    let non_finite =
+        match dtype {
+            "F16" => bytes.as_chunks::<2>().0.iter().any(|value| {
+                let bits = u16::from_le_bytes([value[0], value[1]]);
+                bits & 0x7c00 == 0x7c00
+            }),
+            "BF16" => bytes.as_chunks::<2>().0.iter().any(|value| {
+                let bits = u16::from_le_bytes([value[0], value[1]]);
+                bits & 0x7f80 == 0x7f80
+            }),
+            "F32" => bytes.as_chunks::<4>().0.iter().any(|value| {
+                !f32::from_le_bytes([value[0], value[1], value[2], value[3]]).is_finite()
+            }),
+            "F64" => bytes.as_chunks::<8>().0.iter().any(|value| {
+                !f64::from_le_bytes([
+                    value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+                ])
+                .is_finite()
+            }),
+            "BOOL" | "I8" | "U8" | "I16" | "U16" | "I32" | "U32" | "I64" | "U64" => false,
+            unsupported => {
+                return Err(SubstrateError::UnsupportedSafetensorsDtype {
+                    tensor: "<finite scan>".to_string(),
+                    dtype: unsupported.to_string(),
+                });
+            }
+        };
     Ok(non_finite)
 }

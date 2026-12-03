@@ -388,7 +388,7 @@ impl GatewayState {
 
 async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     if let Err(response) = authorize(&state, &headers).await {
-        return response;
+        return *response;
     }
     let status = state.admission.status().await;
     if status.state != AdmissionState::Approved {
@@ -403,7 +403,7 @@ async fn chat_completions(
     request: Request<Body>,
 ) -> Response {
     if let Err(response) = authorize(&state, &headers).await {
-        return response;
+        return *response;
     }
     let status = state.admission.status().await;
     if status.state != AdmissionState::Approved {
@@ -523,17 +523,17 @@ async fn forward_response(state: &GatewayState, response: reqwest::Response) -> 
         })
 }
 
-async fn authorize(state: &GatewayState, headers: &HeaderMap) -> Result<(), Response> {
+async fn authorize(state: &GatewayState, headers: &HeaderMap) -> Result<(), Box<Response>> {
     if let Some(expected) = state.config.api_key.as_deref() {
         let supplied = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "));
         if supplied != Some(expected) {
-            return Err(error_response(
+            return Err(Box::new(error_response(
                 StatusCode::UNAUTHORIZED,
                 "missing or invalid bearer token",
-            ));
+            )));
         }
     }
     Ok(())

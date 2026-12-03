@@ -6,10 +6,15 @@ set -uo pipefail
 log=$(mktemp) || exit 1
 trap 'rm -f "$log"' EXIT
 
-"$@" 2>&1 | tee "$log"
+CARGO_TERM_COLOR=never "$@" 2>&1 | tee "$log"
 statuses=("${PIPESTATUS[@]}")
 if (( statuses[0] != 0 )); then
-  message=$(tail -n 50 "$log")
+  # Keep compiler failures visible within GitHub's annotation size limit and
+  # avoid copying verbose dependency environment dumps into public annotations.
+  message=$(grep -Ei 'error|fatal|unsupported|panicked|not found|cannot|failed' "$log" | tail -n 12 | cut -c 1-240)
+  if [[ -z "$message" ]]; then
+    message="Build command failed with exit status ${statuses[0]}; see job log."
+  fi
   message=${message//%/%25}
   message=${message//$'\r'/%0D}
   message=${message//$'\n'/%0A}
