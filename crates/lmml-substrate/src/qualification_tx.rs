@@ -606,6 +606,8 @@ pub struct QualificationOperatorActivation {
     pub authorization_id: String,
     /// Authorization sequence approved by the operator.
     pub authorization_sequence: u64,
+    /// Monotonic operator activation sequence.
+    pub activation_sequence: u64,
     /// Signing algorithm used by the protected operator workflow.
     pub signing_algorithm: String,
     /// Detached activation signature.
@@ -621,6 +623,16 @@ pub struct QualificationPackage {
     pub package_id: String,
     /// Hash of the canonical package payload excluding this field.
     pub package_hash: Hash256,
+    /// Trust-root identity used by the authorization.
+    pub trust_root_id: String,
+    /// Fingerprint computed from the loaded public trust root.
+    pub trust_root_fingerprint: Hash256,
+    /// External authorization-anchor hash.
+    pub authorization_anchor_hash: Hash256,
+    /// External revocation-anchor hash.
+    pub revocation_anchor_hash: Hash256,
+    /// External activation-anchor hash.
+    pub activation_anchor_hash: Hash256,
     /// All authorization, snapshot, loader, secret, and CMIO inputs.
     pub input: QualificationTransactionInput,
     /// Optional explicit activation. Preflight can inspect an assembled package
@@ -633,6 +645,11 @@ impl QualificationPackage {
     pub fn content_hash(&self) -> Result<Hash256, SubstrateError> {
         let mut unsigned = self.clone();
         unsigned.package_hash = zero_hash();
+        unsigned.input.authorization.signature_hex.clear();
+        unsigned.input.authorization.canonical_payload_hash = zero_hash();
+        if let Some(activation) = &mut unsigned.activation {
+            activation.signature_hex.clear();
+        }
         let payload = serde_json::to_vec(&unsigned)
             .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
         Ok(crate::sha256_data(&payload))
@@ -643,6 +660,14 @@ impl QualificationPackage {
         if self.schema_version != crate::SCHEMA_VERSION
             || self.package_id.trim().is_empty()
             || self.package_hash == zero_hash()
+            || self.trust_root_id.trim().is_empty()
+            || self.trust_root_fingerprint == zero_hash()
+            || self.authorization_anchor_hash == zero_hash()
+            || self.revocation_anchor_hash == zero_hash()
+            || self.activation_anchor_hash == zero_hash()
+            || self.trust_root_fingerprint
+                != crate::sha256_data(self.input.trust_root.public_key_hex.as_bytes())
+            || self.trust_root_id != self.input.trust_root.key_id
             || self.package_hash != self.content_hash()?
         {
             return Err(SubstrateError::InvalidApprovalContract(
@@ -661,6 +686,7 @@ impl QualificationPackage {
                     || activation.package_hash != self.package_hash
                     || activation.authorization_id != self.input.authorization.authorization_id
                     || activation.authorization_sequence != self.input.authorization.sequence
+                    || activation.activation_sequence == 0
                     || activation.signing_algorithm != "ed25519"
                     || activation.signature_hex.trim().is_empty()
                 {
