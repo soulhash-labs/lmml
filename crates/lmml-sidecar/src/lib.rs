@@ -5,6 +5,13 @@
 //! ownership of command construction, endpoint verification, model identity,
 //! and backend-specific metrics.
 
+mod qualification;
+
+pub use qualification::{
+    QualificationLifecycle, QualificationLifecycleError, QualificationProcess,
+    QualificationProcessObservation,
+};
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;

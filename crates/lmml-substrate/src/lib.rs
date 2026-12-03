@@ -17,6 +17,7 @@ mod adapter;
 mod approval;
 mod lifecycle;
 mod qualification;
+mod qualification_results;
 mod qualification_tx;
 mod runtime_inputs;
 mod storage;
@@ -26,6 +27,7 @@ pub use adapter::*;
 pub use approval::*;
 pub use lifecycle::*;
 pub use qualification::*;
+pub use qualification_results::*;
 pub use qualification_tx::*;
 pub use runtime_inputs::*;
 pub use storage::{

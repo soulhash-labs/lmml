@@ -31,6 +31,10 @@ use tokio::sync::oneshot;
 use tokio::sync::RwLock;
 
 mod qualification_isolation;
+mod qualification_probe;
+pub use qualification_probe::{
+    verify_qualification_backend_access, QualificationBackendProbeError,
+};
 
 /// Maximum request body size before policy validation.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;

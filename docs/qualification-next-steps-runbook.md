@@ -240,3 +240,91 @@ Stop and require package regeneration on:
 - Process identity or loader closure uncertainty.
 - Secret scan or redaction failure.
 - Required evidence unavailable or unsupported.
+
+## Implementation checkpoint and broader roadmap
+
+This checkpoint distinguishes library implementation from operational proof.
+The command surface in `crates/lmml-tui/src/model_cli.rs` provides package
+assembly, signing, activation, static preflight, simulation, and recovery. It
+does not yet provide a controlled live qualification runner. The phases above
+are a runbook, not a claim that supplying a package completes that integration.
+
+`lmml_gateway::verify_qualification_backend_access` is an explicit live helper,
+not part of static preflight. It checks anonymous and gateway-client access to
+`/v1/models`, `/v1/chat/completions`, and `/v1/completions`, then verifies private
+authenticated model discovery. It sends no inference prompt and never changes
+admission state. Its fixture tests do not attest a real backend's process,
+socket ownership, other endpoints, or resistance to a same-user process reading
+credentials. Those remain separate isolation and deployment checks.
+
+`lmml_sidecar::QualificationLifecycle` checks complete process identity and
+bounded readiness/recovery through an ownership-provider interface. It has no
+production process adapter and cannot adopt a journal PID. Its mock tests are
+not evidence of OS process-tree isolation. Unsupported or timed-out cleanup
+remains unresolved rather than being reported as completed.
+
+`crates/lmml-substrate/src/qualification_results` provides signed result
+envelopes, bounded verification/loading, and no-clobber Unix persistence.
+Bindings include the run nonce, package/configuration/snapshot, observed live
+hardware and loader hashes, and applicable CMIO reservation state. Signing does
+not establish that the observations were made or passed correctness policy.
+This initial API supports an explicitly authorized result signer sharing the
+runtime authorization root; separate result roots are rejected. External
+receipt-anchor commits, evidence collection, redaction and review remain the
+orchestrator's responsibility. Non-Unix result publication is rejected before
+writes; that is not a claim of cross-platform durability support.
+
+Before claiming the four remaining qualification slices complete:
+
+1. Obtain real operator-selected package, authority, evidence, and activation
+   anchor paths. Candidate GGUF records are not qualification authorization.
+2. Implement the live orchestrator connecting preflight, fresh hardware and
+   loader evidence, owned process supervision, CMIO state, blocked gateway,
+   and durable activation. The simulation/rehearsal path cannot substitute.
+3. Exercise the approved workload and failure cases; persist measured signed
+   result receipts. A signing API or synthetic fixture is not run evidence.
+4. Obtain independent evidence review and explicit exact-profile activation.
+   Do not manufacture review decisions or enable scheduling from test success.
+
+### Colibri and CMIO
+
+Existing evidence: `docs/colibri-audit-e479104.md`, backend-neutral resource
+accounting, admission simulation, reservations, and persistent recovery in
+`crates/lmml-cmio/src/lib.rs`. The source audit is pinned; it is not a local
+backend qualification. There is no dedicated Colibri adapter in the current
+crate tree.
+
+Next work: supervised adapter with effective transport/model verification;
+API, streaming, cancellation and cache-isolation conformance; CPU reference
+versus mixed-placement correctness; one approved host/model benchmark. Reuse
+CMIO and the sidecar rather than adding another scheduler. Orion profiling,
+automatic selection, Kimi missing-expert checks, and distributed execution
+remain distinct uncompleted gates. Do not infer them from the Colibri audit.
+
+### OpenSet
+
+Existing evidence: `docs/openset-audit-d47281c.md`, the API's OpenSet identity and
+inspection-only classification, and the generic `lmml-sidecar` supervisor.
+There is no dedicated OpenSet adapter in the current crate tree.
+
+Next work: immutable preparation lineage retaining original and MTP inputs;
+pinned backend build; isolated launcher/cache integration; endpoint and SSE
+conformance; cancellation and cross-principal cache tests; real CPU/RAM/ISA
+qualification on the approved Lenovo node. Do not run the upstream installer
+as a substitute for managed preparation or advertise an unqualified profile.
+
+### Successor training
+
+This is not a blank implementation: `model_cli/successor.rs` implements
+authorization and report registration/admission, substrate
+`lifecycle/successor.rs` checks parent/structure/provenance/baseline bindings,
+and `scripts/qlora_lifecycle.py` plus `scripts/merge_lora.py` implement training
+evidence and explicit-dtype merge/equivalence support. See
+`docs/qwen38-model-lifecycle.md` for the workflow.
+
+Next work: review these existing paths against the integration prompt, run a
+frozen baseline and an authorized training/merge/regression campaign, and
+retain its actual evidence before admitting a successor. In particular, audit
+the distinction between declared reports and independently measured tensor
+changes/equivalence. Reuse the existing gates, preserve the pristine base, and
+do not call a successor qualified merely because report fixtures pass.
