@@ -8,11 +8,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    loader_closure_hash, validate_qualification_result_header, validate_qualification_snapshot,
-    validate_qualification_transition, validate_secret_scan,
+    loader_closure_hash, validate_approval_trust_root, validate_qualification_result_header,
+    validate_qualification_snapshot, validate_qualification_transition, validate_secret_scan,
     verify_runtime_qualification_authorization, ApprovalTrustRoot, Hash256, LoaderLibraryEvidence,
     QualificationAuthorizationAnchor, QualificationReceiptAnchor, QualificationResultReceiptHeader,
     QualificationSecretScan, QualificationSnapshotIdentity, QualificationTransactionState,
@@ -608,6 +609,14 @@ pub struct QualificationOperatorActivation {
     pub authorization_sequence: u64,
     /// Monotonic operator activation sequence.
     pub activation_sequence: u64,
+    /// Trust-root key used to sign the activation.
+    pub signing_key_id: String,
+    /// Fingerprint of the public key used to sign the activation.
+    pub public_key_fingerprint: Hash256,
+    /// Trust-root epoch accepted for the activation.
+    pub trust_root_epoch: u64,
+    /// Revocation state accepted for the activation.
+    pub revocation_state_hash: Hash256,
     /// Signing algorithm used by the protected operator workflow.
     pub signing_algorithm: String,
     /// Detached activation signature.
@@ -647,9 +656,9 @@ impl QualificationPackage {
         unsigned.package_hash = zero_hash();
         unsigned.input.authorization.signature_hex.clear();
         unsigned.input.authorization.canonical_payload_hash = zero_hash();
-        if let Some(activation) = &mut unsigned.activation {
-            activation.signature_hex.clear();
-        }
+        // Activation is signed after package assembly and is therefore an
+        // external envelope decision, not part of the package identity.
+        unsigned.activation = None;
         let payload = serde_json::to_vec(&unsigned)
             .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
         Ok(crate::sha256_data(&payload))
@@ -687,6 +696,11 @@ impl QualificationPackage {
                     || activation.authorization_id != self.input.authorization.authorization_id
                     || activation.authorization_sequence != self.input.authorization.sequence
                     || activation.activation_sequence == 0
+                    || activation.signing_key_id != self.trust_root_id
+                    || activation.public_key_fingerprint != self.trust_root_fingerprint
+                    || activation.trust_root_epoch != self.input.authorization.trust_root_epoch
+                    || activation.revocation_state_hash
+                        != self.input.authorization.revocation_state_hash
                     || activation.signing_algorithm != "ed25519"
                     || activation.signature_hex.trim().is_empty()
                 {
@@ -694,11 +708,106 @@ impl QualificationPackage {
                         "operator activation does not match qualification package".into(),
                     ));
                 }
+                verify_qualification_operator_activation(activation, self, &self.input.trust_root)?;
                 Ok(())
             }
             (None, false) => Ok(()),
         }
     }
+}
+
+/// Sign the operator activation using the protected Ed25519 key reference.
+pub fn sign_qualification_operator_activation(
+    activation: &mut QualificationOperatorActivation,
+    trust_root: &ApprovalTrustRoot,
+    pkcs8_private_key: &[u8],
+) -> Result<(), SubstrateError> {
+    validate_approval_trust_root(trust_root)?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key)
+        .map_err(|_| SubstrateError::InvalidApprovalContract("invalid signing key".into()))?;
+    let public_key = pair.public_key().as_ref();
+    let fingerprint = crate::sha256_data(activation_hex_encode(public_key).as_bytes());
+    let expected = crate::sha256_data(trust_root.public_key_hex.as_bytes());
+    if fingerprint != expected {
+        return Err(SubstrateError::ApprovalSignatureInvalid);
+    }
+    activation.signing_key_id = trust_root.key_id.clone();
+    activation.public_key_fingerprint = expected;
+    activation.trust_root_epoch = trust_root.key_epoch;
+    activation.signing_algorithm = "ed25519".into();
+    activation.signature_hex.clear();
+    activation.signature_hex = activation_hex_encode(
+        pair.sign(&operator_activation_payload(activation)?)
+            .as_ref(),
+    );
+    Ok(())
+}
+
+/// Verify an operator activation against the package trust root.
+pub fn verify_qualification_operator_activation(
+    activation: &QualificationOperatorActivation,
+    package: &QualificationPackage,
+    trust_root: &ApprovalTrustRoot,
+) -> Result<(), SubstrateError> {
+    validate_approval_trust_root(trust_root)?;
+    if activation.signing_key_id != trust_root.key_id
+        || activation.public_key_fingerprint
+            != crate::sha256_data(trust_root.public_key_hex.as_bytes())
+        || activation.trust_root_epoch != trust_root.key_epoch
+        || activation.package_hash != package.package_hash
+        || activation.authorization_id != package.input.authorization.authorization_id
+        || activation.authorization_sequence != package.input.authorization.sequence
+        || activation.revocation_state_hash != package.input.authorization.revocation_state_hash
+        || activation.signature_hex.is_empty()
+    {
+        return Err(SubstrateError::ApprovalSignatureInvalid);
+    }
+    let public_key = activation_hex_decode(&trust_root.public_key_hex)?;
+    let signature = activation_hex_decode(&activation.signature_hex)?;
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&operator_activation_payload(activation)?, &signature)
+        .map_err(|_| SubstrateError::ApprovalSignatureInvalid)
+}
+
+fn activation_hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn activation_hex_decode(value: &str) -> Result<Vec<u8>, SubstrateError> {
+    if !value.len().is_multiple_of(2) {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "activation signature is not valid hexadecimal".into(),
+        ));
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| {
+            u8::from_str_radix(&value[index..index + 2], 16).map_err(|_| {
+                SubstrateError::InvalidApprovalContract(
+                    "activation signature is not valid hexadecimal".into(),
+                )
+            })
+        })
+        .collect()
+}
+
+fn operator_activation_payload(
+    activation: &QualificationOperatorActivation,
+) -> Result<Vec<u8>, SubstrateError> {
+    let mut unsigned = activation.clone();
+    unsigned.signature_hex.clear();
+    let mut payload = b"LMML/QUALIFICATION-ACTIVATION/v1".to_vec();
+    payload.extend(
+        serde_json::to_vec(&unsigned)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
+    );
+    Ok(payload)
 }
 
 /// Auditable failure record emitted when a transaction rolls back.
@@ -923,6 +1032,33 @@ pub fn recover_qualification_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_activation_signing_binds_trust_root_and_epoch() {
+        let (trust_root, private_key) =
+            crate::generate_approval_trust_root("operator-1").expect("trust root");
+        let hash = Hash256::parse("a".repeat(64)).expect("hash");
+        let mut activation = QualificationOperatorActivation {
+            activation_id: "activation-1".into(),
+            operator_id: "reviewer-1".into(),
+            activated_at: "2026-12-03T00:00:00Z".into(),
+            package_hash: hash.clone(),
+            authorization_id: "authorization-1".into(),
+            authorization_sequence: 1,
+            activation_sequence: 1,
+            signing_key_id: String::new(),
+            public_key_fingerprint: hash.clone(),
+            trust_root_epoch: 0,
+            revocation_state_hash: hash,
+            signing_algorithm: String::new(),
+            signature_hex: String::new(),
+        };
+        sign_qualification_operator_activation(&mut activation, &trust_root, &private_key)
+            .expect("activation signing");
+        assert_eq!(activation.signing_key_id, trust_root.key_id);
+        assert_eq!(activation.trust_root_epoch, trust_root.key_epoch);
+        assert!(!activation.signature_hex.is_empty());
+    }
 
     #[test]
     fn rollback_is_exactly_once_and_quarantines_receipts() {

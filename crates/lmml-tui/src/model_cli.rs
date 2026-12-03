@@ -252,6 +252,54 @@ pub(crate) enum ModelCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Sign the runtime authorization and publish an immutable package store entry.
+    QualificationPackageSign {
+        /// Unsigned qualification package JSON.
+        #[arg(long)]
+        package: PathBuf,
+        /// Public trust-root JSON.
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Protected Ed25519 PKCS#8 key reference.
+        #[arg(long)]
+        private_key: PathBuf,
+        /// Content-addressed package-store root.
+        #[arg(long)]
+        store_dir: PathBuf,
+        /// Emit machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign a separate operator activation envelope for a signed package.
+    QualificationPackageActivate {
+        /// Signed qualification package JSON.
+        #[arg(long)]
+        package: PathBuf,
+        /// Public trust-root JSON.
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Protected Ed25519 PKCS#8 key reference.
+        #[arg(long)]
+        private_key: PathBuf,
+        /// Stable operator activation identifier.
+        #[arg(long)]
+        activation_id: String,
+        /// Operator identity.
+        #[arg(long)]
+        operator_id: String,
+        /// Monotonic activation sequence.
+        #[arg(long)]
+        activation_sequence: u64,
+        /// RFC3339 activation timestamp.
+        #[arg(long)]
+        activated_at: String,
+        /// Output activated package JSON. Must not already exist.
+        #[arg(long)]
+        output: PathBuf,
+        /// Emit machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Execute the complete launch-free qualification lifecycle from a JSON input.
     QualificationSimulate {
         /// JSON qualification transaction input.
@@ -665,6 +713,34 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
             authorization_anchor: &authorization_anchor_hash,
             revocation_anchor: &revocation_anchor_hash,
             activation_anchor: &activation_anchor_hash,
+            output: &output,
+            json,
+        }),
+        ModelCommand::QualificationPackageSign {
+            package,
+            trust_root,
+            private_key,
+            store_dir,
+            json,
+        } => qualification_package_sign(&package, &trust_root, &private_key, &store_dir, json),
+        ModelCommand::QualificationPackageActivate {
+            package,
+            trust_root,
+            private_key,
+            activation_id,
+            operator_id,
+            activation_sequence,
+            activated_at,
+            output,
+            json,
+        } => qualification_package_activate(QualificationPackageActivationOptions {
+            package: &package,
+            trust_root: &trust_root,
+            private_key: &private_key,
+            activation_id: &activation_id,
+            operator_id: &operator_id,
+            activation_sequence,
+            activated_at: &activated_at,
             output: &output,
             json,
         }),
@@ -1576,6 +1652,217 @@ fn qualification_package_assemble(options: QualificationPackageAssembly<'_>) -> 
         println!("status: review/signing required");
     }
     0
+}
+
+fn qualification_package_sign(
+    package_path: &Path,
+    trust_root_path: &Path,
+    private_key_path: &Path,
+    store_root: &Path,
+    json: bool,
+) -> i32 {
+    let mut package: lmml_substrate::QualificationPackage = match read_json(package_path) {
+        Ok(package) => package,
+        Err(error) => return model_cli_error("qualification package", error),
+    };
+    let trust_root = match lmml_substrate::load_approval_trust_root(trust_root_path) {
+        Ok(root) => root,
+        Err(error) => return model_cli_error("qualification trust root", error),
+    };
+    let private_key = match std::fs::read(private_key_path) {
+        Ok(key) => key,
+        Err(error) => return model_cli_error("qualification signing key", error),
+    };
+    if package.trust_root_id != trust_root.key_id
+        || package.trust_root_fingerprint
+            != lmml_substrate::sha256_data(trust_root.public_key_hex.as_bytes())
+    {
+        return model_cli_error("qualification package", "trust-root binding mismatch");
+    }
+    let content_hash = match package.content_hash() {
+        Ok(hash) => hash,
+        Err(error) => return model_cli_error("qualification package", error),
+    };
+    if package.package_hash != content_hash {
+        return model_cli_error("qualification package", "package hash is invalid");
+    }
+    if let Err(error) = lmml_substrate::sign_runtime_qualification_authorization(
+        &mut package.input.authorization,
+        &private_key,
+    ) {
+        return model_cli_error("qualification authorization signing", error);
+    }
+    if let Err(error) = lmml_substrate::verify_runtime_qualification_authorization(
+        &package.input.authorization,
+        &trust_root,
+    ) {
+        return model_cli_error("qualification authorization verification", error);
+    }
+    if let Err(error) = package.validate_preflight(false) {
+        return model_cli_error("qualification package", error);
+    }
+    let package_dir = store_root.join(package.package_hash.as_str());
+    if let Err(error) = std::fs::create_dir(&package_dir) {
+        return model_cli_error("qualification package store", error);
+    }
+    let payload = match serde_json::to_vec_pretty(&package) {
+        Ok(payload) => payload,
+        Err(error) => return model_cli_error("qualification package serialization", error),
+    };
+    if let Err(error) = write_immutable_file(&package_dir.join("package.json"), &payload) {
+        return model_cli_error("qualification package store", error);
+    }
+    if let Err(error) = write_immutable_file(
+        &package_dir.join("authorization.sig"),
+        package.input.authorization.signature_hex.as_bytes(),
+    ) {
+        return model_cli_error("qualification package store", error);
+    }
+    let package_path = package_dir.join("package.json");
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "package": package_path,
+                "package_hash": package.package_hash,
+                "signed": true,
+                "activation": "required",
+                "launch_free": true,
+            })
+        );
+    } else {
+        println!("signed qualification package: {}", package_path.display());
+        println!("package hash: {}", package.package_hash);
+        println!("status: operator activation required");
+    }
+    0
+}
+
+struct QualificationPackageActivationOptions<'a> {
+    package: &'a Path,
+    trust_root: &'a Path,
+    private_key: &'a Path,
+    activation_id: &'a str,
+    operator_id: &'a str,
+    activation_sequence: u64,
+    activated_at: &'a str,
+    output: &'a Path,
+    json: bool,
+}
+
+fn qualification_package_activate(options: QualificationPackageActivationOptions<'_>) -> i32 {
+    let QualificationPackageActivationOptions {
+        package: package_path,
+        trust_root: trust_root_path,
+        private_key: private_key_path,
+        activation_id,
+        operator_id,
+        activation_sequence,
+        activated_at,
+        output,
+        json,
+    } = options;
+    let mut package: lmml_substrate::QualificationPackage = match read_json(package_path) {
+        Ok(package) => package,
+        Err(error) => return model_cli_error("qualification package", error),
+    };
+    let trust_root = match lmml_substrate::load_approval_trust_root(trust_root_path) {
+        Ok(root) => root,
+        Err(error) => return model_cli_error("qualification trust root", error),
+    };
+    let private_key = match std::fs::read(private_key_path) {
+        Ok(key) => key,
+        Err(error) => return model_cli_error("qualification signing key", error),
+    };
+    if let Err(error) = package.validate_preflight(false) {
+        return model_cli_error("qualification package", error);
+    }
+    let zero = match lmml_substrate::Hash256::parse("0".repeat(64)) {
+        Ok(hash) => hash,
+        Err(error) => return model_cli_error("qualification activation", error),
+    };
+    let mut activation = lmml_substrate::QualificationOperatorActivation {
+        activation_id: activation_id.to_string(),
+        operator_id: operator_id.to_string(),
+        activated_at: activated_at.to_string(),
+        package_hash: package.package_hash.clone(),
+        authorization_id: package.input.authorization.authorization_id.clone(),
+        authorization_sequence: package.input.authorization.sequence,
+        activation_sequence,
+        signing_key_id: String::new(),
+        public_key_fingerprint: zero,
+        trust_root_epoch: 0,
+        revocation_state_hash: package.input.authorization.revocation_state_hash.clone(),
+        signing_algorithm: String::new(),
+        signature_hex: String::new(),
+    };
+    if let Err(error) = lmml_substrate::sign_qualification_operator_activation(
+        &mut activation,
+        &trust_root,
+        &private_key,
+    ) {
+        return model_cli_error("qualification activation signing", error);
+    }
+    package.activation = Some(activation);
+    if let Err(error) = package.validate_preflight(true) {
+        return model_cli_error("qualification activation", error);
+    }
+    let payload = match serde_json::to_vec_pretty(&package) {
+        Ok(payload) => payload,
+        Err(error) => return model_cli_error("qualification activation serialization", error),
+    };
+    if let Err(error) = write_immutable_file(output, &payload) {
+        return model_cli_error("qualification activation", error);
+    }
+    if let Some(activation) = &package.activation {
+        if let Err(error) = write_immutable_file(
+            &output.with_extension("activation.sig"),
+            activation.signature_hex.as_bytes(),
+        ) {
+            return model_cli_error("qualification activation", error);
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "package": output,
+                "package_hash": package.package_hash,
+                "activation_sequence": activation_sequence,
+                "signed": true,
+                "launch_free": true,
+            })
+        );
+    } else {
+        println!("activated qualification package: {}", output.display());
+        println!("package hash: {}", package.package_hash);
+        println!("status: preflight eligible; launch remains deferred");
+    }
+    0
+}
+
+fn write_immutable_file(path: &Path, payload: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "destination has no parent directory".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    use std::io::Write;
+    temporary
+        .write_all(payload)
+        .map_err(|error| error.to_string())?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error.to_string())?;
+    std::fs::File::open(parent)
+        .map_err(|error| error.to_string())?
+        .sync_all()
+        .map_err(|error| error.to_string())
 }
 
 fn qualification_recover(
