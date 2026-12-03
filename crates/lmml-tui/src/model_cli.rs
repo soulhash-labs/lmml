@@ -221,6 +221,9 @@ pub(crate) enum ModelCommand {
         /// Require an explicit operator activation record.
         #[arg(long)]
         require_activation: bool,
+        /// Durable external activation anti-replay anchor.
+        #[arg(long)]
+        activation_anchor: Option<PathBuf>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -293,6 +296,9 @@ pub(crate) enum ModelCommand {
         /// RFC3339 activation timestamp.
         #[arg(long)]
         activated_at: String,
+        /// Durable external activation anti-replay anchor.
+        #[arg(long)]
+        activation_anchor: PathBuf,
         /// Output activated package JSON. Must not already exist.
         #[arg(long)]
         output: PathBuf,
@@ -695,8 +701,14 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
         ModelCommand::QualificationPreflight {
             package,
             require_activation,
+            activation_anchor,
             json,
-        } => qualification_preflight(&package, require_activation, json),
+        } => qualification_preflight(
+            &package,
+            require_activation,
+            activation_anchor.as_deref(),
+            json,
+        ),
         ModelCommand::QualificationPackageAssemble {
             input,
             trust_root,
@@ -731,6 +743,7 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
             operator_id,
             activation_sequence,
             activated_at,
+            activation_anchor,
             output,
             json,
         } => qualification_package_activate(QualificationPackageActivationOptions {
@@ -741,6 +754,7 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
             operator_id: &operator_id,
             activation_sequence,
             activated_at: &activated_at,
+            activation_anchor: &activation_anchor,
             output: &output,
             json,
         }),
@@ -1486,12 +1500,30 @@ fn qualification_status(
     0
 }
 
-fn qualification_preflight(package_path: &Path, require_activation: bool, json: bool) -> i32 {
+fn qualification_preflight(
+    package_path: &Path,
+    require_activation: bool,
+    activation_anchor_path: Option<&Path>,
+    json: bool,
+) -> i32 {
     let package: lmml_substrate::QualificationPackage = match read_json(package_path) {
         Ok(package) => package,
         Err(error) => return model_cli_error("qualification package", error),
     };
-    if let Err(error) = package.validate_preflight(require_activation) {
+    let activation_anchor = if require_activation {
+        let Some(path) = activation_anchor_path else {
+            return model_cli_error("qualification preflight", "activation anchor is required");
+        };
+        match lmml_substrate::load_qualification_activation_anchor(path) {
+            Ok(anchor) => Some(anchor),
+            Err(error) => return model_cli_error("qualification activation anchor", error),
+        }
+    } else {
+        None
+    };
+    if let Err(error) =
+        package.validate_preflight_with_anchor(require_activation, activation_anchor.as_ref())
+    {
         return model_cli_error("qualification preflight", error);
     }
     let output = serde_json::json!({
@@ -1746,6 +1778,7 @@ struct QualificationPackageActivationOptions<'a> {
     operator_id: &'a str,
     activation_sequence: u64,
     activated_at: &'a str,
+    activation_anchor: &'a Path,
     output: &'a Path,
     json: bool,
 }
@@ -1759,6 +1792,7 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
         operator_id,
         activation_sequence,
         activated_at,
+        activation_anchor,
         output,
         json,
     } = options;
@@ -1804,7 +1838,21 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
         return model_cli_error("qualification activation signing", error);
     }
     package.activation = Some(activation);
-    if let Err(error) = package.validate_preflight(true) {
+    if let Err(error) = package.validate_preflight(false) {
+        return model_cli_error("qualification activation", error);
+    }
+    let activation = match package.activation.as_ref() {
+        Some(activation) => activation,
+        None => return model_cli_error("qualification activation", "activation is missing"),
+    };
+    let anchor = match lmml_substrate::store_qualification_activation_anchor(
+        activation_anchor,
+        activation,
+    ) {
+        Ok(anchor) => anchor,
+        Err(error) => return model_cli_error("qualification activation anchor", error),
+    };
+    if let Err(error) = package.validate_preflight_with_anchor(true, Some(&anchor)) {
         return model_cli_error("qualification activation", error);
     }
     let payload = match serde_json::to_vec_pretty(&package) {

@@ -40,6 +40,7 @@ Run the exact installed command:
 lmml model qualification-preflight \
   --package /absolute/path/to/package.json \
   --require-activation \
+  --activation-anchor /absolute/path/to/activation-anchor.json \
   --json
 ```
 

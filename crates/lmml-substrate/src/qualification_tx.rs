@@ -649,6 +649,152 @@ pub struct QualificationPackage {
     pub activation: Option<QualificationOperatorActivation>,
 }
 
+/// Durable anti-replay state for operator activations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationActivationAnchor {
+    /// Contract schema version.
+    pub schema_version: u32,
+    /// Highest activation sequence accepted by this store.
+    pub highest_sequence: u64,
+    /// Package bound to the highest accepted activation.
+    pub package_hash: Hash256,
+    /// Authorization sequence bound to the activation.
+    pub authorization_sequence: u64,
+    /// Trust-root epoch bound to the activation.
+    pub trust_root_epoch: u64,
+    /// Revocation state bound to the activation.
+    pub revocation_state_hash: Hash256,
+    /// Hash of the anchor payload excluding this field.
+    pub state_hash: Hash256,
+}
+
+impl QualificationActivationAnchor {
+    /// Compute the canonical anchor hash.
+    pub fn content_hash(&self) -> Result<Hash256, SubstrateError> {
+        let mut unsigned = self.clone();
+        unsigned.state_hash = zero_hash();
+        let payload = serde_json::to_vec(&unsigned)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+        Ok(crate::sha256_data(&payload))
+    }
+}
+
+/// Validate the current external activation anchor against a package.
+pub fn validate_qualification_activation_anchor(
+    anchor: &QualificationActivationAnchor,
+    package: &QualificationPackage,
+) -> Result<(), SubstrateError> {
+    let Some(activation) = &package.activation else {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "operator activation is missing".into(),
+        ));
+    };
+    if anchor.schema_version != crate::SCHEMA_VERSION
+        || anchor.state_hash == zero_hash()
+        || anchor.state_hash != anchor.content_hash()?
+        || anchor.highest_sequence < activation.activation_sequence
+        || anchor.package_hash != package.package_hash
+        || anchor.authorization_sequence != activation.authorization_sequence
+        || anchor.trust_root_epoch != activation.trust_root_epoch
+        || anchor.revocation_state_hash != activation.revocation_state_hash
+    {
+        return Err(SubstrateError::ApprovalRollback(
+            "activation anchor does not authorize this package".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Load an activation anchor from disk.
+pub fn load_qualification_activation_anchor(
+    path: impl AsRef<Path>,
+) -> Result<QualificationActivationAnchor, SubstrateError> {
+    let path = path.as_ref();
+    let bytes = fs::read(path).map_err(|source| SubstrateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_slice(&bytes).map_err(|source| SubstrateError::InvalidJson {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Advance the external activation anchor without permitting replay.
+pub fn store_qualification_activation_anchor(
+    path: impl AsRef<Path>,
+    activation: &QualificationOperatorActivation,
+) -> Result<QualificationActivationAnchor, SubstrateError> {
+    let path = path.as_ref();
+    let current = match load_qualification_activation_anchor(path) {
+        Ok(anchor) => anchor,
+        Err(SubstrateError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            QualificationActivationAnchor {
+                schema_version: crate::SCHEMA_VERSION,
+                highest_sequence: 0,
+                package_hash: zero_hash(),
+                authorization_sequence: 0,
+                trust_root_epoch: 0,
+                revocation_state_hash: zero_hash(),
+                state_hash: zero_hash(),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if current.state_hash != zero_hash() && current.state_hash != current.content_hash()? {
+        return Err(SubstrateError::ApprovalRollback(
+            "activation anchor is corrupt".into(),
+        ));
+    }
+    if activation.activation_sequence <= current.highest_sequence {
+        return Err(SubstrateError::ApprovalRollback(
+            "activation sequence is not monotonic".into(),
+        ));
+    }
+    let mut next = QualificationActivationAnchor {
+        schema_version: crate::SCHEMA_VERSION,
+        highest_sequence: activation.activation_sequence,
+        package_hash: activation.package_hash.clone(),
+        authorization_sequence: activation.authorization_sequence,
+        trust_root_epoch: activation.trust_root_epoch,
+        revocation_state_hash: activation.revocation_state_hash.clone(),
+        state_hash: zero_hash(),
+    };
+    next.state_hash = next.content_hash()?;
+    let payload = serde_json::to_vec_pretty(&next)
+        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+    let parent = path.parent().ok_or_else(|| {
+        SubstrateError::InvalidApprovalContract("activation anchor has no parent".into())
+    })?;
+    fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, &payload).map_err(|source| SubstrateError::Io {
+        path: temporary.clone(),
+        source,
+    })?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .open(&temporary)
+        .map_err(|source| SubstrateError::Io {
+            path: temporary.clone(),
+            source,
+        })?;
+    file.sync_all().map_err(|source| SubstrateError::Io {
+        path: temporary.clone(),
+        source,
+    })?;
+    fs::rename(&temporary, path).map_err(|source| SubstrateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(next)
+}
+
 impl QualificationPackage {
     /// Compute the canonical content hash for this package.
     pub fn content_hash(&self) -> Result<Hash256, SubstrateError> {
@@ -666,6 +812,15 @@ impl QualificationPackage {
 
     /// Validate the package without probing hardware or launching a process.
     pub fn validate_preflight(&self, require_activation: bool) -> Result<(), SubstrateError> {
+        self.validate_preflight_with_anchor(require_activation, None)
+    }
+
+    /// Validate the package and, when required, its external activation anchor.
+    pub fn validate_preflight_with_anchor(
+        &self,
+        require_activation: bool,
+        activation_anchor: Option<&QualificationActivationAnchor>,
+    ) -> Result<(), SubstrateError> {
         if self.schema_version != crate::SCHEMA_VERSION
             || self.package_id.trim().is_empty()
             || self.package_hash == zero_hash()
@@ -709,6 +864,14 @@ impl QualificationPackage {
                     ));
                 }
                 verify_qualification_operator_activation(activation, self, &self.input.trust_root)?;
+                if require_activation {
+                    let Some(anchor) = activation_anchor else {
+                        return Err(SubstrateError::ApprovalRollback(
+                            "activation anchor is required".into(),
+                        ));
+                    };
+                    validate_qualification_activation_anchor(anchor, self)?;
+                }
                 Ok(())
             }
             (None, false) => Ok(()),
@@ -1058,6 +1221,39 @@ mod tests {
         assert_eq!(activation.signing_key_id, trust_root.key_id);
         assert_eq!(activation.trust_root_epoch, trust_root.key_epoch);
         assert!(!activation.signature_hex.is_empty());
+    }
+
+    #[test]
+    fn activation_anchor_rejects_replay_and_corruption() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let anchor_path = directory.path().join("activation.anchor.json");
+        let hash = Hash256::parse("b".repeat(64)).expect("hash");
+        let activation = QualificationOperatorActivation {
+            activation_id: "activation-1".into(),
+            operator_id: "reviewer-1".into(),
+            activated_at: "2026-12-03T00:00:00Z".into(),
+            package_hash: hash.clone(),
+            authorization_id: "authorization-1".into(),
+            authorization_sequence: 2,
+            activation_sequence: 4,
+            signing_key_id: "operator-1".into(),
+            public_key_fingerprint: hash.clone(),
+            trust_root_epoch: 1,
+            revocation_state_hash: hash,
+            signing_algorithm: "ed25519".into(),
+            signature_hex: "signature".into(),
+        };
+        store_qualification_activation_anchor(&anchor_path, &activation).expect("store anchor");
+        assert!(store_qualification_activation_anchor(&anchor_path, &activation).is_err());
+        let mut corrupted: QualificationActivationAnchor =
+            load_qualification_activation_anchor(&anchor_path).expect("load anchor");
+        corrupted.highest_sequence = 1;
+        fs::write(
+            &anchor_path,
+            serde_json::to_vec(&corrupted).expect("serialize"),
+        )
+        .expect("corrupt anchor");
+        assert!(store_qualification_activation_anchor(&anchor_path, &activation).is_err());
     }
 
     #[test]
