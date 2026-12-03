@@ -1,0 +1,162 @@
+# Qualification Next-Steps Runbook
+
+This runbook starts with a real signed `QualificationPackage`. It does not
+authorize production scheduling, Colibri, OpenSet, RPC, or automatic profile
+promotion.
+
+## Phase 1: Operator package preparation
+
+Collect these immutable inputs:
+
+1. Approved GGUF and managed artifact manifest.
+2. Canonical Safetensors lineage and tokenizer identity.
+3. Attested llama.cpp executable, runtime revision, argv, loader closure, and
+   policy manifests.
+4. Signed public trust root, authorization anchor, revocation anchor, and
+   activation anchor.
+5. CMIO placement plan, active reservation, resource snapshot, expiry, and
+   signed admission receipt.
+6. Operator activation record signed against the final package hash.
+
+Do not use the schema-v1 candidate manifest as a substitute. Do not pass a
+private signing key through the CLI, environment, package, or logs.
+
+The package builder must:
+
+- Rehash every artifact and runtime input.
+- Reuse one immutable deployment snapshot.
+- Compute the package hash from the canonical unsigned envelope with package
+  hash, signatures, and signature metadata excluded.
+- Sign runtime authorization and operator activation with their distinct
+  domain-separated payloads.
+- Store the package under its content-addressed hash.
+- Reopen the stored package and verify it byte-for-byte.
+
+## Phase 2: Static preflight
+
+Run the exact installed command:
+
+```bash
+lmml model qualification-preflight \
+  --package /absolute/path/to/package.json \
+  --require-activation \
+  --json
+```
+
+Static preflight must verify:
+
+- Package schema and non-self-referential hash.
+- Runtime authorization signature and trust-root fingerprint.
+- Authorization sequence, revocation epoch, journal anchor, receipt anchor,
+  and activation sequence.
+- Artifact, lineage, tokenizer, architecture, and snapshot identity.
+- Runtime executable, library closure, argv, and policy identity.
+- Secret exclusion from argv, templates, environment, and snapshot metadata.
+- CMIO reservation ownership, expiry, and exact artifact/runtime bindings.
+- Operator activation package and authorization binding.
+
+Static preflight must not probe hardware, open sockets, contact a gateway, or
+start a process. A failure stops the workflow without changing the runtime
+state. The output should identify the typed failed gate and no secret values.
+
+## Phase 3: Live target verification
+
+Only after static preflight passes:
+
+1. Load the package from the content-addressed store.
+2. Revalidate authorization, revocation, package-store generation, activation
+   sequence, reservation state, and snapshot hash immediately before probing.
+3. Probe the current CPU/GPU, target, driver/runtime, RAM, VRAM, and resource
+   headroom.
+4. Compare live evidence against the signed hardware target constraints.
+5. Persist live hardware evidence separately from the package.
+
+Any mismatch invalidates the package and revokes the reservation. It requires
+a newly assembled and signed package; it must not be repaired in place.
+
+## Phase 4: Controlled runtime launch
+
+Use the exact package snapshot. Do not create a replacement snapshot during
+handoff.
+
+1. Persist a launch intent and bind the CMIO reservation.
+2. Start the attested llama.cpp process behind a blocked gateway.
+3. Record launch nonce, PID, process start time, executable hash, package hash,
+   and transaction ID.
+4. Verify process identity, model identity, readiness, and runtime loader
+   closure, including post-start dynamic library observation.
+5. Prove direct backend access fails from a separate local client.
+6. Verify authentication, cancellation, timeout, shutdown, and mandatory
+   redacting log/crash sinks.
+7. Persist `gateway_activation_intent`.
+8. Activate the gateway and bind the lease using the same package hash,
+   gateway ID, lease ID, activation epoch, and authorization sequence.
+9. Persist `activation_committed` only after both surfaces agree.
+
+If any check fails, keep the gateway blocked, terminate the full process tree,
+and release or revoke the reservation according to the failure policy.
+
+## Phase 5: Evidence run
+
+Run only the approved fixture policy. Generate separate signed receipts for:
+
+- Configuration and deployment.
+- Correctness and output/logit evidence.
+- Memory and resource measurements.
+- Performance, including warm/cold state, actual context, TTFT, prefill,
+  decode, repetitions, and variance.
+
+Unsupported metrics must produce signed `unsupported` results with provider and
+reason. Required unsupported metrics fail automatic acceptance; optional ones
+remain reviewable and cannot be treated as passes.
+
+Persist only redacted logs and crash output. Quarantine only redacted data.
+
+## Phase 6: Independent review
+
+The reviewer checks:
+
+- Every receipt binds to the package, authorization, artifact, runtime,
+  hardware, loader, reservation, and activation sequence.
+- Correctness meets the declared policy.
+- Resource and performance evidence covers the approved workload.
+- Unsupported metrics are permitted by policy.
+- No direct backend exposure or secret persistence occurred.
+- Gateway, lease, journal, and CMIO state agree.
+
+Rejection revokes authorization and reservation, stops the runtime, blocks the
+gateway, quarantines redacted evidence, and records the failure. Quarantine
+failure leaves the reservation revoked and marks `quarantine_failed`.
+
+## Phase 7: Explicit profile activation
+
+Passing receipts do not enable scheduling. A separate operator action must
+activate the exact qualified tuple:
+
+```text
+package hash
+artifact hash
+runtime and loader hashes
+hardware evidence hash
+receipt set
+review decision
+trust/revocation epochs
+CMIO placement policy
+```
+
+Until this action succeeds, CMIO scheduling, Colibri, OpenSet, RPC, and
+distributed execution remain disabled.
+
+## Stop conditions
+
+Stop and require package regeneration on:
+
+- Any hash, target, driver, library, snapshot, policy, or reservation drift.
+- Stale or rolled-back trust, revocation, journal, receipt, or activation
+  anchors.
+- Missing operator activation.
+- Direct backend access.
+- Gateway/lease disagreement.
+- Process identity or loader closure uncertainty.
+- Secret scan or redaction failure.
+- Required evidence unavailable or unsupported.
