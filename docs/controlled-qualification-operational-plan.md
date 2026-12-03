@@ -61,6 +61,8 @@ Run:
 
 ```text
 lmml model qualification-preflight \
+  --authority /protected/operator/qualification-authority.json \
+  --evidence /protected/operator/qualification-evidence.json \
   --package <managed-package.json> \
   --require-activation \
   --json
@@ -221,6 +223,37 @@ backends remain inspection-only.
 | Profile | Explicit operator activation | Keep scheduling disabled |
 
 ## Stop conditions
+
+### Disposable-fixture implementation boundary
+
+Package signing now publishes `package.json`, `authorization.sig`,
+`package-signature.json`, and `assembly.json` together. The store must already
+exist with mode 0700. Linux publication uses a private staging directory,
+file/directory sync, an exclusive writer lock, and an atomic no-replace rename.
+Other platforms fail explicitly until an equivalent primitive is implemented.
+Unsupported-platform refusal occurs before filesystem writes, even for retries
+of existing bundles. Tests exercise this branch on Linux; a native non-Linux
+test also covers the production dispatcher when run on that platform.
+An exact retry validates all bundle bytes; partial or conflicting entries fail.
+The deterministic assembly record is outside the package hash preimage and is
+not a signed runtime result or qualification receipt. Operator activation remains
+a separate operation.
+
+`ActivationRehearsal` exercises intent -> gateway prepared -> lease bound ->
+committed ordering in the existing anchored journal. Its binding includes the
+package, gateway, lease, reservation, authorization ID/sequence, and epoch.
+Its states are deliberately distinct from serving states; no rehearsal result
+can enable forwarding or issue a runtime lease. Reopening any recorded operation
+records a blocked outcome, including after a completed rehearsal.
+
+The qualification gateway constructor requires separate client/backend keys and
+literal loopback HTTP, starts blocked, and opens no socket. Proxy inheritance
+and redirects are disabled. A disposable authenticated backend test checks
+rejection of anonymous clients and clients holding only the public gateway key.
+This tests the transport contract, not real llama.cpp isolation. Unix socket
+transport is not yet implemented. Backend authentication, effective listener
+ownership, the serving activation transaction, and continuous revocation must
+still be verified in the explicitly authorized live slice.
 
 Stop without retry when any of these occur:
 

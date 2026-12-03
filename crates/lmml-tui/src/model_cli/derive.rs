@@ -209,12 +209,21 @@ async fn derive_model_with<A: GgufAdmissionProvider>(
         );
         return 1;
     }
-    if quant.is_quantized() && !quantizer_supports(&quantizer, quant).await {
-        eprintln!(
-            "model derive refused: installed llama-quantize does not advertise {}",
-            quant.label()
-        );
-        return 1;
+    if quant.is_quantized() {
+        match quantizer_supports(&quantizer, quant).await {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "model derive refused: installed llama-quantize does not advertise {}",
+                    quant.label()
+                );
+                return 1;
+            }
+            Err(error) => {
+                eprintln!("model derive refused: cannot probe llama-quantize: {error}");
+                return 1;
+            }
+        }
     }
     let container_provenance = match (rocm_container, rocm_image) {
         (Some(runtime), Some(image)) => {
@@ -637,18 +646,21 @@ async fn tool_version(path: &Path) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-async fn quantizer_supports(path: &Path, quant: QuantizationArg) -> bool {
-    Command::new(path)
-        .arg("--help")
-        .output()
-        .await
-        .ok()
-        .map(|output| {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-            text.contains(quant.label())
-        })
-        .unwrap_or(false)
+async fn quantizer_supports(path: &Path, quant: QuantizationArg) -> std::io::Result<bool> {
+    probe_quantizer_help(Command::new(path).arg("--help"), quant).await
+}
+
+async fn probe_quantizer_help(
+    command: &mut Command,
+    quant: QuantizationArg,
+) -> std::io::Result<bool> {
+    let output = command.output().await?;
+    // Some quantizers print usage to stderr and return nonzero for --help.
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| word == quant.label()))
 }
 
 async fn command_version(command: &str) -> String {

@@ -30,6 +30,8 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::sync::RwLock;
 
+mod qualification_isolation;
+
 /// Maximum request body size before policy validation.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -265,6 +267,8 @@ impl GatewayState {
             ));
         }
         let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(GatewayError::HttpClient)?;
@@ -553,7 +557,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    fn schema() -> RequestPromptSchema {
+    pub(super) fn schema() -> RequestPromptSchema {
         RequestPromptSchema {
             schema_version: 1,
             schema_id: "chat-v1".into(),

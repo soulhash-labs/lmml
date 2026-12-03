@@ -1,0 +1,11 @@
+---
+source: crates/lmml-tui/src/model_cli.rs
+expression: missing.to_string()
+---
+error: the following required arguments were not provided:
+  --authority <AUTHORITY>
+  --evidence <EVIDENCE>
+
+Usage: lmml model qualification-preflight --package <PACKAGE> --authority <AUTHORITY> --evidence <EVIDENCE> --require-activation
+
+For more information, try '--help'.

@@ -7,6 +7,8 @@
 mod artifacts;
 mod baseline;
 mod derive;
+mod qualification_recovery;
+mod qualification_validation;
 mod successor;
 
 use std::path::{Path, PathBuf};
@@ -218,6 +220,12 @@ pub(crate) enum ModelCommand {
         /// Versioned qualification package JSON.
         #[arg(long)]
         package: PathBuf,
+        /// Operator-managed pinned roots and current authorization/revocation authority.
+        #[arg(long)]
+        authority: PathBuf,
+        /// Local snapshot and current CMIO evidence to revalidate without probing.
+        #[arg(long)]
+        evidence: PathBuf,
         /// Require an explicit operator activation record.
         #[arg(long)]
         require_activation: bool,
@@ -736,11 +744,15 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
         ),
         ModelCommand::QualificationPreflight {
             package,
+            authority,
+            evidence,
             require_activation,
             activation_anchor,
             json,
         } => qualification_preflight(
             &package,
+            &authority,
+            &evidence,
             require_activation,
             activation_anchor.as_deref(),
             json,
@@ -1563,6 +1575,8 @@ fn qualification_status(
 
 fn qualification_preflight(
     package_path: &Path,
+    authority_path: &Path,
+    evidence_path: &Path,
     require_activation: bool,
     activation_anchor_path: Option<&Path>,
     json: bool,
@@ -1582,9 +1596,13 @@ fn qualification_preflight(
     } else {
         None
     };
-    if let Err(error) =
-        package.validate_preflight_with_anchor(require_activation, activation_anchor.as_ref())
-    {
+    if let Err(error) = qualification_validation::verify(
+        &package,
+        authority_path,
+        evidence_path,
+        require_activation,
+        activation_anchor.as_ref(),
+    ) {
         return model_cli_error("qualification preflight", error);
     }
     let output = serde_json::json!({
@@ -1725,6 +1743,7 @@ fn qualification_package_assemble(options: QualificationPackageAssembly<'_>) -> 
         );
     }
     let mut package = lmml_substrate::QualificationPackage {
+        runtime_signature: None,
         schema_version: lmml_substrate::SCHEMA_VERSION,
         package_id: package_id.to_string(),
         package_hash: lmml_substrate::sha256_data(b"unsigned-package"),
@@ -1843,27 +1862,18 @@ fn qualification_package_sign(
     ) {
         return model_cli_error("qualification authorization verification", error);
     }
+    if let Err(error) =
+        lmml_substrate::sign_qualification_package(&mut package, &trust_root, &private_key)
+    {
+        return model_cli_error("qualification package signing", error);
+    }
     if let Err(error) = package.validate_preflight(false) {
         return model_cli_error("qualification package", error);
     }
-    let package_dir = store_root.join(package.package_hash.as_str());
-    if let Err(error) = std::fs::create_dir(&package_dir) {
-        return model_cli_error("qualification package store", error);
-    }
-    let payload = match serde_json::to_vec_pretty(&package) {
-        Ok(payload) => payload,
-        Err(error) => return model_cli_error("qualification package serialization", error),
+    let package_path = match lmml_substrate::publish_qualification_package(store_root, &package) {
+        Ok(path) => path,
+        Err(error) => return model_cli_error("qualification package store", error),
     };
-    if let Err(error) = write_immutable_file(&package_dir.join("package.json"), &payload) {
-        return model_cli_error("qualification package store", error);
-    }
-    if let Err(error) = write_immutable_file(
-        &package_dir.join("authorization.sig"),
-        package.input.authorization.signature_hex.as_bytes(),
-    ) {
-        return model_cli_error("qualification package store", error);
-    }
-    let package_path = package_dir.join("package.json");
     if json {
         println!(
             "{}",
@@ -1920,8 +1930,7 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
             Ok(root) => root,
             Err(error) => return model_cli_error("operator trust root", error),
         };
-    if package.input.trust_root.key_id != trust_root.key_id
-        || package.operator_trust_root != operator_trust_root
+    if package.input.trust_root != trust_root || package.operator_trust_root != operator_trust_root
     {
         return model_cli_error(
             "qualification trust roots",
@@ -1935,19 +1944,14 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
     if let Err(error) = package.validate_preflight(false) {
         return model_cli_error("qualification package", error);
     }
+    if let Err(error) =
+        lmml_substrate::verify_qualification_package_signature(&package, &trust_root)
+    {
+        return model_cli_error("qualification package signature", error);
+    }
     let zero = match lmml_substrate::Hash256::parse("0".repeat(64)) {
         Ok(hash) => hash,
         Err(error) => return model_cli_error("qualification activation", error),
-    };
-    let activation_sequence = match lmml_substrate::allocate_qualification_activation_sequence(
-        activation_anchor,
-        &package.package_hash,
-        package.input.authorization.sequence,
-        package.input.authorization.trust_root_epoch,
-        &package.input.authorization.revocation_state_hash,
-    ) {
-        Ok(sequence) => sequence,
-        Err(error) => return model_cli_error("qualification activation anchor", error),
     };
     let activated_at = match time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -1955,7 +1959,7 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
         Ok(value) => value,
         Err(error) => return model_cli_error("qualification activation time", error),
     };
-    let mut activation = lmml_substrate::QualificationOperatorActivation {
+    let activation = lmml_substrate::QualificationOperatorActivation {
         activation_id: activation_id.to_string(),
         operator_id: operator_id.to_string(),
         activated_at,
@@ -1963,7 +1967,7 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
         package_hash: package.package_hash.clone(),
         authorization_id: package.input.authorization.authorization_id.clone(),
         authorization_sequence: package.input.authorization.sequence,
-        activation_sequence,
+        activation_sequence: 0,
         signing_key_id: String::new(),
         signing_scope: "operator-activation".into(),
         public_key_fingerprint: zero,
@@ -1972,29 +1976,20 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
         signing_algorithm: String::new(),
         signature_hex: String::new(),
     };
-    if let Err(error) = lmml_substrate::sign_qualification_operator_activation(
-        &mut activation,
-        &operator_trust_root,
+    let anchor = match lmml_substrate::activate_qualification_package(
+        activation_anchor,
+        &mut package,
+        activation,
         &private_key,
     ) {
-        return model_cli_error("qualification activation signing", error);
-    }
-    package.activation = Some(activation);
+        Ok(anchor) => anchor,
+        Err(error) => return model_cli_error("qualification activation signing", error),
+    };
     if let Err(error) = package.validate_preflight(false) {
         return model_cli_error("qualification activation", error);
     }
-    let activation = match package.activation.as_ref() {
-        Some(activation) => activation,
-        None => return model_cli_error("qualification activation", "activation is missing"),
-    };
-    let anchor = match lmml_substrate::store_qualification_activation_anchor(
-        activation_anchor,
-        activation,
-    ) {
-        Ok(anchor) => anchor,
-        Err(error) => return model_cli_error("qualification activation anchor", error),
-    };
-    if let Err(error) = package.validate_preflight_with_anchor(true, Some(&anchor)) {
+    if let Err(error) = lmml_substrate::validate_qualification_activation_anchor(&anchor, &package)
+    {
         return model_cli_error("qualification activation", error);
     }
     let payload = match serde_json::to_vec_pretty(&package) {
@@ -2018,7 +2013,9 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
             serde_json::json!({
                 "package": output,
                 "package_hash": package.package_hash,
-                "activation_sequence": activation_sequence,
+                "activation_sequence": anchor.highest_sequence,
+                "activation_state_hash": anchor.state_hash,
+                "authority_update_required": true,
                 "signed": true,
                 "launch_free": true,
             })
@@ -2026,7 +2023,7 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
     } else {
         println!("activated qualification package: {}", output.display());
         println!("package hash: {}", package.package_hash);
-        println!("status: preflight eligible; launch remains deferred");
+        println!("status: commit activation state hash to protected authority, then run static preflight; launch remains deferred");
     }
     0
 }
@@ -2146,65 +2143,17 @@ fn qualification_recover(
     revocation_epoch: u64,
     json: bool,
 ) -> i32 {
-    let mut journal = match lmml_substrate::QualificationJournalStore::open(
+    let (changed, transaction) = match qualification_recovery::recover(
         journal_path,
         anchor_path,
+        transaction_path,
+        quarantine_root,
         authorization_sequence,
         revocation_epoch,
     ) {
-        Ok(journal) => journal,
-        Err(error) => return model_cli_error("qualification journal", error),
-    };
-    let Some((generation, mut transaction)) =
-        (match lmml_substrate::load_qualification_transaction(transaction_path) {
-            Ok(transaction) => transaction,
-            Err(error) => return model_cli_error("qualification transaction", error),
-        })
-    else {
-        return model_cli_error(
-            "qualification recovery",
-            "transaction document does not exist",
-        );
-    };
-    let changed = match lmml_substrate::recover_qualification_transaction(
-        &mut transaction,
-        quarantine_root,
-    ) {
-        Ok(changed) => changed,
+        Ok(result) => result,
         Err(error) => return model_cli_error("qualification recovery", error),
     };
-    let operation_id = format!("{}-recover", transaction.transaction_id);
-    let payload_hash = lmml_substrate::sha256_data(
-        format!("{}:{:?}", transaction.transaction_id, transaction.state).as_bytes(),
-    );
-    if let Err(error) = journal
-        .start(&operation_id, &operation_id, payload_hash.clone())
-        .and_then(|_| {
-            journal.complete(
-                &operation_id,
-                &operation_id,
-                payload_hash,
-                if changed {
-                    "recovered"
-                } else {
-                    "already_terminal"
-                },
-                transaction.authorization_sequence,
-                revocation_epoch,
-            )
-        })
-    {
-        return model_cli_error("qualification recovery journal", error);
-    }
-    if changed {
-        if let Err(error) = lmml_substrate::persist_qualification_transaction(
-            transaction_path,
-            &transaction,
-            generation,
-        ) {
-            return model_cli_error("qualification recovery persistence", error);
-        }
-    }
     if json {
         println!(
             "{}",
@@ -2393,6 +2342,47 @@ fn default_substrate_manifest_path(data_root: &Path, lineage_id: &str) -> PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualification_preflight_requires_external_authority_and_evidence() {
+        use clap::Parser;
+        let missing = crate::Cli::try_parse_from([
+            "lmml",
+            "model",
+            "qualification-preflight",
+            "--package",
+            "package.json",
+            "--require-activation",
+        ])
+        .expect_err("external trust inputs required");
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        insta::assert_snapshot!(
+            "qualification_preflight_requires_external_inputs",
+            missing.to_string()
+        );
+        let parsed = crate::Cli::try_parse_from([
+            "lmml",
+            "model",
+            "qualification-preflight",
+            "--package",
+            "package.json",
+            "--authority",
+            "authority.json",
+            "--evidence",
+            "evidence.json",
+            "--json",
+        ])
+        .expect("complete static command");
+        assert!(matches!(
+            parsed.command,
+            Some(crate::Command::Model {
+                command: ModelCommand::QualificationPreflight { .. }
+            })
+        ));
+    }
 
     #[test]
     fn managed_manifest_path_is_derived_from_lineage() {

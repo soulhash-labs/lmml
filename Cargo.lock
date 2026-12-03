@@ -1131,12 +1131,14 @@ name = "lmml-substrate"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "time",
+ "tracing",
 ]
 
 [[package]]

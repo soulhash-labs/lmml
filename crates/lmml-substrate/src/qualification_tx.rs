@@ -22,6 +22,22 @@ use crate::{
     RuntimeQualificationAuthorization, SubstrateError,
 };
 
+mod anchor;
+mod authority;
+mod journal_wal;
+mod package;
+mod publication;
+pub use publication::publish_qualification_package;
+mod activation_rehearsal;
+pub use activation_rehearsal::*;
+#[cfg(test)]
+mod test_support;
+pub use anchor::*;
+pub use authority::*;
+pub use package::{
+    sign_qualification_operator_activation, verify_qualification_operator_activation,
+};
+
 const JOURNAL_SCHEMA_VERSION: u32 = 1;
 
 /// Durable operation phase in the cross-store qualification journal.
@@ -83,6 +99,7 @@ pub struct QualificationJournalStore {
     anchor_path: PathBuf,
     document: QualificationJournalDocument,
     anchor: QualificationJournalAnchor,
+    _store_lock: anchor::StoreLock,
 }
 
 impl QualificationJournalStore {
@@ -95,6 +112,30 @@ impl QualificationJournalStore {
     ) -> Result<Self, SubstrateError> {
         let path = path.into();
         let anchor_path = anchor_path.into();
+        let parent = path.parent().ok_or_else(|| {
+            SubstrateError::InvalidApprovalContract("journal path has no parent".into())
+        })?;
+        fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let lock_path = path.with_extension("journal-lock");
+        let store_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| SubstrateError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+        store_lock.try_lock().map_err(|error| {
+            SubstrateError::InvalidApprovalContract(format!(
+                "qualification journal is exclusively owned: {error}"
+            ))
+        })?;
+        let store_lock = anchor::StoreLock(store_lock);
         let document = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
@@ -127,6 +168,14 @@ impl QualificationJournalStore {
                 })
             }
         };
+        let (document, anchor) = journal_wal::recover(
+            &path,
+            &anchor_path,
+            document,
+            anchor,
+            authorization_sequence,
+            revocation_epoch,
+        )?;
         if anchor.schema_version != JOURNAL_SCHEMA_VERSION
             || anchor.generation != document.entries.len() as u64
             || anchor.state_hash != document.state_hash
@@ -142,6 +191,7 @@ impl QualificationJournalStore {
             anchor_path,
             document,
             anchor,
+            _store_lock: store_lock,
         })
     }
 
@@ -275,83 +325,20 @@ impl QualificationJournalStore {
         authorization_sequence: u64,
         revocation_epoch: u64,
     ) -> Result<(), SubstrateError> {
-        self.document.entries.push(entry);
-        self.document.state_hash = journal_state_hash(&self.document.entries)?;
-        self.persist(authorization_sequence, revocation_epoch)
-    }
-
-    fn persist(
-        &mut self,
-        authorization_sequence: u64,
-        revocation_epoch: u64,
-    ) -> Result<(), SubstrateError> {
-        let parent = self.path.parent().ok_or_else(|| {
-            SubstrateError::InvalidApprovalContract("journal path has no parent".into())
-        })?;
-        fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        let payload = serde_json::to_vec_pretty(&self.document)
-            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
-        let temporary =
-            tempfile::NamedTempFile::new_in(parent).map_err(|source| SubstrateError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        let temporary_path = temporary.path().to_path_buf();
-        let mut file = temporary.as_file();
-        file.write_all(&payload)
-            .map_err(|source| SubstrateError::Io {
-                path: temporary_path.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| SubstrateError::Io {
-            path: temporary_path.clone(),
-            source,
-        })?;
-        temporary
-            .persist(&self.path)
-            .map_err(|error| SubstrateError::Io {
-                path: self.path.clone(),
-                source: error.error,
-            })?;
-        sync_directory(parent)?;
-        self.anchor = QualificationJournalAnchor {
+        let mut next = self.document.clone();
+        next.entries.push(entry);
+        next.state_hash = journal_state_hash(&next.entries)?;
+        let anchor = QualificationJournalAnchor {
             schema_version: JOURNAL_SCHEMA_VERSION,
-            generation: self.document.entries.len() as u64,
-            state_hash: self.document.state_hash.clone(),
+            generation: next.entries.len() as u64,
+            state_hash: next.state_hash.clone(),
             authorization_sequence: authorization_sequence.max(self.anchor.authorization_sequence),
             revocation_epoch: revocation_epoch.max(self.anchor.revocation_epoch),
         };
-        let anchor_payload = serde_json::to_vec_pretty(&self.anchor)
-            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
-        let anchor_tmp =
-            tempfile::NamedTempFile::new_in(parent).map_err(|source| SubstrateError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        anchor_tmp
-            .as_file()
-            .write_all(&anchor_payload)
-            .map_err(|source| SubstrateError::Io {
-                path: anchor_tmp.path().to_path_buf(),
-                source,
-            })?;
-        anchor_tmp
-            .as_file()
-            .sync_all()
-            .map_err(|source| SubstrateError::Io {
-                path: anchor_tmp.path().to_path_buf(),
-                source,
-            })?;
-        anchor_tmp
-            .persist(&self.anchor_path)
-            .map_err(|error| SubstrateError::Io {
-                path: self.anchor_path.clone(),
-                source: error.error,
-            })?;
-        sync_directory(parent)
+        journal_wal::append(&self.path, &self.anchor_path, &self.anchor, &anchor, &next)?;
+        self.document = next;
+        self.anchor = anchor;
+        Ok(())
     }
 }
 
@@ -371,6 +358,14 @@ pub fn persist_qualification_transaction(
     expected_generation: u64,
 ) -> Result<u64, SubstrateError> {
     let path = path.as_ref();
+    let parent = path.parent().ok_or_else(|| {
+        SubstrateError::InvalidApprovalContract("transaction path has no parent".into())
+    })?;
+    fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let _lock = anchor::store_lock(path)?;
     let current = load_qualification_transaction(path)?;
     let current_generation = current.as_ref().map_or(0, |(generation, _)| *generation);
     if current_generation != expected_generation {
@@ -378,7 +373,9 @@ pub fn persist_qualification_transaction(
             "qualification transaction generation conflict: expected {expected_generation}, current {current_generation}"
         )));
     }
-    let generation = expected_generation + 1;
+    let generation = expected_generation.checked_add(1).ok_or_else(|| {
+        SubstrateError::ApprovalRollback("transaction generation exhausted".into())
+    })?;
     let transaction_hash = crate::sha256_data(
         &serde_json::to_vec(transaction)
             .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
@@ -661,612 +658,9 @@ pub struct QualificationPackage {
     /// Optional explicit activation. Preflight can inspect an assembled package
     /// without it; serving admission requires it.
     pub activation: Option<QualificationOperatorActivation>,
-}
-
-/// Durable anti-replay state for operator activations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QualificationActivationAnchor {
-    /// Contract schema version.
-    pub schema_version: u32,
-    /// Highest activation sequence accepted by this store.
-    pub highest_sequence: u64,
-    /// Package bound to the highest accepted activation.
-    pub package_hash: Hash256,
-    /// Authorization sequence bound to the activation.
-    pub authorization_sequence: u64,
-    /// Trust-root epoch bound to the activation.
-    pub trust_root_epoch: u64,
-    /// Revocation state bound to the activation.
-    pub revocation_state_hash: Hash256,
-    /// Operator root that owns this sequencing anchor.
-    pub signer_key_id: String,
-    /// Fingerprint of the anchor signer root.
-    pub signer_fingerprint: Hash256,
-    /// Scope authorized for anchor sequencing.
-    pub signer_scope: String,
-    /// Hash of the anchor payload excluding this field.
-    pub state_hash: Hash256,
-}
-
-/// Signed, one-time initialization ceremony for an activation anchor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QualificationActivationAnchorInitialization {
-    /// Anchor schema version.
-    pub schema_version: u32,
-    /// Signer key identity.
-    pub signing_key_id: String,
-    /// Signer public-key fingerprint.
-    pub public_key_fingerprint: Hash256,
-    /// Scope authorized for anchor initialization.
-    pub signing_scope: String,
-    /// Trust-root epoch accepted by the ceremony.
-    pub trust_root_epoch: u64,
-    /// Revocation state accepted by the ceremony.
-    pub revocation_state_hash: Hash256,
-    /// Detached initialization signature.
-    pub signature_hex: String,
-}
-
-/// Sign an activation-anchor initialization ceremony before exclusive storage.
-pub fn sign_qualification_activation_anchor_initialization(
-    initialization: &mut QualificationActivationAnchorInitialization,
-    trust_root: &ApprovalTrustRoot,
-    pkcs8_private_key: &[u8],
-) -> Result<(), SubstrateError> {
-    validate_approval_trust_root(trust_root)?;
-    let pair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key).map_err(|_| {
-        SubstrateError::InvalidApprovalContract("invalid anchor signing key".into())
-    })?;
-    let fingerprint = crate::sha256_data(hex_encode(pair.public_key().as_ref()).as_bytes());
-    if fingerprint != crate::sha256_data(trust_root.public_key_hex.as_bytes()) {
-        return Err(SubstrateError::ApprovalSignatureInvalid);
-    }
-    initialization.signing_key_id = trust_root.key_id.clone();
-    initialization.public_key_fingerprint = fingerprint;
-    initialization.signing_scope = "operator-activation-anchor".into();
-    initialization.trust_root_epoch = trust_root.key_epoch;
-    initialization.signature_hex.clear();
-    initialization.signature_hex = hex_encode(
-        pair.sign(&anchor_initialization_payload(initialization)?)
-            .as_ref(),
-    );
-    Ok(())
-}
-
-/// Initialize an activation anchor exactly once using a signed ceremony.
-pub fn initialize_qualification_activation_anchor(
-    path: impl AsRef<Path>,
-    initialization: &QualificationActivationAnchorInitialization,
-    trust_root: &ApprovalTrustRoot,
-    pkcs8_private_key: &[u8],
-) -> Result<QualificationActivationAnchor, SubstrateError> {
-    validate_approval_trust_root(trust_root)?;
-    if path.as_ref().exists() {
-        return Err(SubstrateError::ApprovalConflict(
-            "activation anchor is already initialized".into(),
-        ));
-    }
-    if initialization.schema_version != crate::SCHEMA_VERSION
-        || initialization.signing_key_id != trust_root.key_id
-        || initialization.public_key_fingerprint
-            != crate::sha256_data(trust_root.public_key_hex.as_bytes())
-        || initialization.signing_scope != "operator-activation-anchor"
-        || initialization.trust_root_epoch != trust_root.key_epoch
-        || initialization.revocation_state_hash == zero_hash()
-        || initialization.signature_hex.trim().is_empty()
-    {
-        return Err(SubstrateError::InvalidApprovalContract(
-            "activation anchor initialization is invalid".into(),
-        ));
-    }
-    let pair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key).map_err(|_| {
-        SubstrateError::InvalidApprovalContract("invalid anchor signing key".into())
-    })?;
-    if crate::sha256_data(hex_encode(pair.public_key().as_ref()).as_bytes())
-        != initialization.public_key_fingerprint
-    {
-        return Err(SubstrateError::ApprovalSignatureInvalid);
-    }
-    let signature = hex_decode(&initialization.signature_hex)?;
-    UnparsedPublicKey::new(&ED25519, hex_decode(&trust_root.public_key_hex)?)
-        .verify(&anchor_initialization_payload(initialization)?, &signature)
-        .map_err(|_| SubstrateError::ApprovalSignatureInvalid)?;
-    let anchor = QualificationActivationAnchor {
-        schema_version: crate::SCHEMA_VERSION,
-        highest_sequence: 0,
-        package_hash: zero_hash(),
-        authorization_sequence: 0,
-        trust_root_epoch: initialization.trust_root_epoch,
-        revocation_state_hash: initialization.revocation_state_hash.clone(),
-        signer_key_id: initialization.signing_key_id.clone(),
-        signer_fingerprint: initialization.public_key_fingerprint.clone(),
-        signer_scope: initialization.signing_scope.clone(),
-        state_hash: zero_hash(),
-    };
-    let mut anchor = anchor;
-    anchor.state_hash = anchor.content_hash()?;
-    let payload = serde_json::to_vec_pretty(&anchor)
-        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
-    let parent = path.as_ref().parent().ok_or_else(|| {
-        SubstrateError::InvalidApprovalContract("activation anchor has no parent".into())
-    })?;
-    fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path.as_ref())
-        .map_err(|source| SubstrateError::Io {
-            path: path.as_ref().to_path_buf(),
-            source,
-        })?;
-    file.write_all(&payload)
-        .map_err(|source| SubstrateError::Io {
-            path: path.as_ref().to_path_buf(),
-            source,
-        })?;
-    file.sync_all().map_err(|source| SubstrateError::Io {
-        path: path.as_ref().to_path_buf(),
-        source,
-    })?;
-    Ok(anchor)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    bytes.iter().fold(
-        String::with_capacity(bytes.len() * 2),
-        |mut output, byte| {
-            output.push(HEX[(byte >> 4) as usize] as char);
-            output.push(HEX[(byte & 0x0f) as usize] as char);
-            output
-        },
-    )
-}
-
-fn hex_decode(value: &str) -> Result<Vec<u8>, SubstrateError> {
-    if !value.len().is_multiple_of(2) {
-        return Err(SubstrateError::InvalidApprovalContract(
-            "invalid hexadecimal signature".into(),
-        ));
-    }
-    (0..value.len())
-        .step_by(2)
-        .map(|index| {
-            u8::from_str_radix(&value[index..index + 2], 16).map_err(|_| {
-                SubstrateError::InvalidApprovalContract("invalid hexadecimal signature".into())
-            })
-        })
-        .collect()
-}
-
-fn anchor_initialization_payload(
-    initialization: &QualificationActivationAnchorInitialization,
-) -> Result<Vec<u8>, SubstrateError> {
-    let mut unsigned = initialization.clone();
-    unsigned.signature_hex.clear();
-    let mut payload = b"LMML/QUALIFICATION-ANCHOR-INIT/v1".to_vec();
-    payload.extend(
-        serde_json::to_vec(&unsigned)
-            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
-    );
-    Ok(payload)
-}
-
-impl QualificationActivationAnchor {
-    /// Compute the canonical anchor hash.
-    pub fn content_hash(&self) -> Result<Hash256, SubstrateError> {
-        let mut unsigned = self.clone();
-        unsigned.state_hash = zero_hash();
-        let payload = serde_json::to_vec(&unsigned)
-            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
-        Ok(crate::sha256_data(&payload))
-    }
-}
-
-/// Validate the current external activation anchor against a package.
-pub fn validate_qualification_activation_anchor(
-    anchor: &QualificationActivationAnchor,
-    package: &QualificationPackage,
-) -> Result<(), SubstrateError> {
-    let Some(activation) = &package.activation else {
-        return Err(SubstrateError::InvalidApprovalContract(
-            "operator activation is missing".into(),
-        ));
-    };
-    if anchor.schema_version != crate::SCHEMA_VERSION
-        || anchor.state_hash == zero_hash()
-        || anchor.state_hash != anchor.content_hash()?
-        || anchor.highest_sequence < activation.activation_sequence
-        || anchor.package_hash != package.package_hash
-        || anchor.signer_key_id != package.operator_trust_root.key_id
-        || anchor.signer_fingerprint
-            != crate::sha256_data(package.operator_trust_root.public_key_hex.as_bytes())
-        || anchor.signer_scope != "operator-activation-anchor"
-        || anchor.authorization_sequence != activation.authorization_sequence
-        || anchor.trust_root_epoch != activation.trust_root_epoch
-        || anchor.revocation_state_hash != activation.revocation_state_hash
-    {
-        return Err(SubstrateError::ApprovalRollback(
-            "activation anchor does not authorize this package".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Load an activation anchor from disk.
-pub fn load_qualification_activation_anchor(
-    path: impl AsRef<Path>,
-) -> Result<QualificationActivationAnchor, SubstrateError> {
-    let path = path.as_ref();
-    let bytes = fs::read(path).map_err(|source| SubstrateError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    serde_json::from_slice(&bytes).map_err(|source| SubstrateError::InvalidJson {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-/// Advance the external activation anchor without permitting replay.
-pub fn store_qualification_activation_anchor(
-    path: impl AsRef<Path>,
-    activation: &QualificationOperatorActivation,
-) -> Result<QualificationActivationAnchor, SubstrateError> {
-    let path = path.as_ref();
-    let current = match load_qualification_activation_anchor(path) {
-        Ok(anchor) => anchor,
-        Err(SubstrateError::Io { ref source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Err(SubstrateError::InvalidApprovalContract(
-                "activation anchor must be initialized by a signed ceremony".into(),
-            ));
-        }
-        Err(error) => return Err(error),
-    };
-    if current.state_hash != zero_hash() && current.state_hash != current.content_hash()? {
-        return Err(SubstrateError::ApprovalRollback(
-            "activation anchor is corrupt".into(),
-        ));
-    }
-    if activation.activation_sequence == current.highest_sequence
-        && activation.package_hash == current.package_hash
-        && activation.authorization_sequence == current.authorization_sequence
-    {
-        return Ok(current);
-    }
-    if activation.activation_sequence < current.highest_sequence {
-        return Err(SubstrateError::ApprovalRollback(
-            "activation sequence is not monotonic".into(),
-        ));
-    }
-    let mut next = QualificationActivationAnchor {
-        schema_version: crate::SCHEMA_VERSION,
-        highest_sequence: activation.activation_sequence,
-        package_hash: activation.package_hash.clone(),
-        authorization_sequence: activation.authorization_sequence,
-        trust_root_epoch: activation.trust_root_epoch,
-        revocation_state_hash: activation.revocation_state_hash.clone(),
-        signer_key_id: current.signer_key_id.clone(),
-        signer_fingerprint: current.signer_fingerprint.clone(),
-        signer_scope: current.signer_scope.clone(),
-        state_hash: zero_hash(),
-    };
-    next.state_hash = next.content_hash()?;
-    let payload = serde_json::to_vec_pretty(&next)
-        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
-    let parent = path.parent().ok_or_else(|| {
-        SubstrateError::InvalidApprovalContract("activation anchor has no parent".into())
-    })?;
-    fs::create_dir_all(parent).map_err(|source| SubstrateError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, &payload).map_err(|source| SubstrateError::Io {
-        path: temporary.clone(),
-        source,
-    })?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .open(&temporary)
-        .map_err(|source| SubstrateError::Io {
-            path: temporary.clone(),
-            source,
-        })?;
-    file.sync_all().map_err(|source| SubstrateError::Io {
-        path: temporary.clone(),
-        source,
-    })?;
-    fs::rename(&temporary, path).map_err(|source| SubstrateError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(next)
-}
-
-/// Allocate the next activation sequence through the durable anchor store.
-pub fn allocate_qualification_activation_sequence(
-    path: impl AsRef<Path>,
-    package_hash: &Hash256,
-    authorization_sequence: u64,
-    trust_root_epoch: u64,
-    revocation_state_hash: &Hash256,
-) -> Result<u64, SubstrateError> {
-    let _lock = ActivationAnchorLock::acquire(path.as_ref())?;
-    let current = match load_qualification_activation_anchor(path.as_ref()) {
-        Ok(anchor) => anchor,
-        Err(SubstrateError::Io { ref source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Err(SubstrateError::InvalidApprovalContract(
-                "activation anchor must be initialized by a signed ceremony".into(),
-            ));
-        }
-        Err(error) => return Err(error),
-    };
-    if current.state_hash != zero_hash() && current.state_hash != current.content_hash()? {
-        return Err(SubstrateError::ApprovalRollback(
-            "activation anchor is corrupt".into(),
-        ));
-    }
-    let activation = QualificationOperatorActivation {
-        activation_id: "allocation".into(),
-        operator_id: "allocation".into(),
-        activated_at: "allocation".into(),
-        time_source: "lmml/system-clock/v1".into(),
-        package_hash: package_hash.clone(),
-        authorization_id: "allocation".into(),
-        authorization_sequence,
-        activation_sequence: current.highest_sequence.saturating_add(1),
-        signing_key_id: "allocation".into(),
-        signing_scope: "operator-activation".into(),
-        public_key_fingerprint: zero_hash(),
-        trust_root_epoch,
-        revocation_state_hash: revocation_state_hash.clone(),
-        signing_algorithm: "allocation".into(),
-        signature_hex: String::new(),
-    };
-    let next = store_qualification_activation_anchor(path, &activation)?;
-    Ok(next.highest_sequence)
-}
-
-struct ActivationAnchorLock(PathBuf);
-
-impl ActivationAnchorLock {
-    fn acquire(anchor: &Path) -> Result<Self, SubstrateError> {
-        let lock = anchor.with_extension("lock");
-        fs::create_dir(&lock).map_err(|source| SubstrateError::Io {
-            path: lock.clone(),
-            source,
-        })?;
-        Ok(Self(lock))
-    }
-}
-
-impl Drop for ActivationAnchorLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
-    }
-}
-
-impl QualificationPackage {
-    /// Compute the canonical content hash for this package.
-    pub fn content_hash(&self) -> Result<Hash256, SubstrateError> {
-        let mut unsigned = self.clone();
-        unsigned.package_hash = zero_hash();
-        unsigned.input.authorization.signature_hex.clear();
-        unsigned.input.authorization.canonical_payload_hash = zero_hash();
-        // Activation is signed after package assembly and is therefore an
-        // external envelope decision, not part of the package identity.
-        unsigned.activation = None;
-        let payload = serde_json::to_vec(&unsigned)
-            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
-        Ok(crate::sha256_data(&payload))
-    }
-
-    /// Validate the package without probing hardware or launching a process.
-    pub fn validate_preflight(&self, require_activation: bool) -> Result<(), SubstrateError> {
-        self.validate_preflight_with_anchor(require_activation, None)
-    }
-
-    /// Validate the package and, when required, its external activation anchor.
-    pub fn validate_preflight_with_anchor(
-        &self,
-        require_activation: bool,
-        activation_anchor: Option<&QualificationActivationAnchor>,
-    ) -> Result<(), SubstrateError> {
-        if self.schema_version != crate::SCHEMA_VERSION
-            || self.package_id.trim().is_empty()
-            || self.package_hash == zero_hash()
-            || self.trust_root_id.trim().is_empty()
-            || self.trust_root_fingerprint == zero_hash()
-            || self.authorization_anchor_hash == zero_hash()
-            || self.revocation_anchor_hash == zero_hash()
-            || self.activation_anchor_hash == zero_hash()
-            || self.trust_root_fingerprint
-                != crate::sha256_data(self.input.trust_root.public_key_hex.as_bytes())
-            || self.trust_root_id != self.input.trust_root.key_id
-            || self.package_hash != self.content_hash()?
-        {
-            return Err(SubstrateError::InvalidApprovalContract(
-                "qualification package identity is invalid".into(),
-            ));
-        }
-        validate_approval_trust_root(&self.operator_trust_root)?;
-        if self.operator_trust_root.key_id == self.input.trust_root.key_id {
-            return Err(SubstrateError::InvalidApprovalContract(
-                "operator and runtime trust roots must be distinct".into(),
-            ));
-        }
-        if self.cmio_policy.policy_id.trim().is_empty()
-            || self.cmio_policy.policy_hash == zero_hash()
-        {
-            return Err(SubstrateError::InvalidApprovalContract(
-                "CMIO policy identity is incomplete".into(),
-            ));
-        }
-        crate::validate_qualification_time_policy(&self.trusted_time_policy)?;
-        if let Some(binding) = &self.input.authorization.cmio {
-            let Some(cmio_root) = &self.cmio_trust_root else {
-                return Err(SubstrateError::InvalidApprovalContract(
-                    "CMIO trust root is required for a CMIO binding".into(),
-                ));
-            };
-            crate::verify_qualification_cmio_binding(binding, cmio_root)?;
-        }
-        validate_qualification_inputs(&self.input)?;
-        match (&self.activation, require_activation) {
-            (None, true) => Err(SubstrateError::InvalidApprovalContract(
-                "operator activation is required".into(),
-            )),
-            (Some(activation), _) => {
-                if activation.activation_id.trim().is_empty()
-                    || activation.operator_id.trim().is_empty()
-                    || activation.activated_at.trim().is_empty()
-                    || activation.time_source != self.trusted_time_policy.time_source
-                    || activation.package_hash != self.package_hash
-                    || activation.authorization_id != self.input.authorization.authorization_id
-                    || activation.authorization_sequence != self.input.authorization.sequence
-                    || activation.activation_sequence == 0
-                    || activation.signing_key_id != self.operator_trust_root.key_id
-                    || activation.signing_scope != "operator-activation"
-                    || activation.public_key_fingerprint
-                        != crate::sha256_data(self.operator_trust_root.public_key_hex.as_bytes())
-                    || activation.trust_root_epoch != self.input.authorization.trust_root_epoch
-                    || activation.revocation_state_hash
-                        != self.input.authorization.revocation_state_hash
-                    || activation.signing_algorithm != "ed25519"
-                    || activation.signature_hex.trim().is_empty()
-                {
-                    return Err(SubstrateError::InvalidApprovalContract(
-                        "operator activation does not match qualification package".into(),
-                    ));
-                }
-                verify_qualification_operator_activation(
-                    activation,
-                    self,
-                    &self.operator_trust_root,
-                )?;
-                validate_qualification_activation_time(
-                    &self.trusted_time_policy,
-                    &self.input.authorization.issued_at,
-                    &activation.activated_at,
-                    time::OffsetDateTime::now_utc(),
-                )?;
-                if require_activation {
-                    let Some(anchor) = activation_anchor else {
-                        return Err(SubstrateError::ApprovalRollback(
-                            "activation anchor is required".into(),
-                        ));
-                    };
-                    validate_qualification_activation_anchor(anchor, self)?;
-                }
-                Ok(())
-            }
-            (None, false) => Ok(()),
-        }
-    }
-}
-
-/// Sign the operator activation using the protected Ed25519 key reference.
-pub fn sign_qualification_operator_activation(
-    activation: &mut QualificationOperatorActivation,
-    trust_root: &ApprovalTrustRoot,
-    pkcs8_private_key: &[u8],
-) -> Result<(), SubstrateError> {
-    validate_approval_trust_root(trust_root)?;
-    let pair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key)
-        .map_err(|_| SubstrateError::InvalidApprovalContract("invalid signing key".into()))?;
-    let public_key = pair.public_key().as_ref();
-    let fingerprint = crate::sha256_data(activation_hex_encode(public_key).as_bytes());
-    let expected = crate::sha256_data(trust_root.public_key_hex.as_bytes());
-    if fingerprint != expected {
-        return Err(SubstrateError::ApprovalSignatureInvalid);
-    }
-    activation.signing_key_id = trust_root.key_id.clone();
-    activation.signing_scope = "operator-activation".into();
-    activation.public_key_fingerprint = expected;
-    activation.trust_root_epoch = trust_root.key_epoch;
-    activation.signing_algorithm = "ed25519".into();
-    activation.signature_hex.clear();
-    activation.signature_hex = activation_hex_encode(
-        pair.sign(&operator_activation_payload(activation)?)
-            .as_ref(),
-    );
-    Ok(())
-}
-
-/// Verify an operator activation against the package trust root.
-pub fn verify_qualification_operator_activation(
-    activation: &QualificationOperatorActivation,
-    package: &QualificationPackage,
-    trust_root: &ApprovalTrustRoot,
-) -> Result<(), SubstrateError> {
-    validate_approval_trust_root(trust_root)?;
-    if activation.signing_key_id != trust_root.key_id
-        || activation.signing_scope != "operator-activation"
-        || activation.public_key_fingerprint
-            != crate::sha256_data(trust_root.public_key_hex.as_bytes())
-        || activation.trust_root_epoch != trust_root.key_epoch
-        || activation.package_hash != package.package_hash
-        || activation.authorization_id != package.input.authorization.authorization_id
-        || activation.authorization_sequence != package.input.authorization.sequence
-        || activation.revocation_state_hash != package.input.authorization.revocation_state_hash
-        || activation.signature_hex.is_empty()
-    {
-        return Err(SubstrateError::ApprovalSignatureInvalid);
-    }
-    let public_key = activation_hex_decode(&trust_root.public_key_hex)?;
-    let signature = activation_hex_decode(&activation.signature_hex)?;
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&operator_activation_payload(activation)?, &signature)
-        .map_err(|_| SubstrateError::ApprovalSignatureInvalid)
-}
-
-fn activation_hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
-
-fn activation_hex_decode(value: &str) -> Result<Vec<u8>, SubstrateError> {
-    if !value.len().is_multiple_of(2) {
-        return Err(SubstrateError::InvalidApprovalContract(
-            "activation signature is not valid hexadecimal".into(),
-        ));
-    }
-    (0..value.len())
-        .step_by(2)
-        .map(|index| {
-            u8::from_str_radix(&value[index..index + 2], 16).map_err(|_| {
-                SubstrateError::InvalidApprovalContract(
-                    "activation signature is not valid hexadecimal".into(),
-                )
-            })
-        })
-        .collect()
-}
-
-fn operator_activation_payload(
-    activation: &QualificationOperatorActivation,
-) -> Result<Vec<u8>, SubstrateError> {
-    let mut unsigned = activation.clone();
-    unsigned.signature_hex.clear();
-    let mut payload = b"LMML/QUALIFICATION-ACTIVATION/v1".to_vec();
-    payload.extend(
-        serde_json::to_vec(&unsigned)
-            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
-    );
-    Ok(payload)
+    /// Detached runtime signature over the complete unsigned package identity.
+    #[serde(default)]
+    pub runtime_signature: Option<QualificationPackageSignature>,
 }
 
 /// Auditable failure record emitted when a transaction rolls back.
@@ -1522,111 +916,6 @@ mod tests {
     }
 
     #[test]
-    fn activation_anchor_rejects_replay_and_corruption() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let anchor_path = directory.path().join("activation.anchor.json");
-        let hash = Hash256::parse("b".repeat(64)).expect("hash");
-        let mut initial = QualificationActivationAnchor {
-            schema_version: crate::SCHEMA_VERSION,
-            highest_sequence: 0,
-            package_hash: zero_hash(),
-            authorization_sequence: 0,
-            trust_root_epoch: 1,
-            revocation_state_hash: hash.clone(),
-            signer_key_id: "operator-1".into(),
-            signer_fingerprint: hash.clone(),
-            signer_scope: "operator-activation-anchor".into(),
-            state_hash: zero_hash(),
-        };
-        initial.state_hash = initial.content_hash().expect("initial anchor hash");
-        fs::write(
-            &anchor_path,
-            serde_json::to_vec(&initial).expect("serialize initial"),
-        )
-        .expect("initialize anchor fixture");
-        let activation = QualificationOperatorActivation {
-            activation_id: "activation-1".into(),
-            operator_id: "reviewer-1".into(),
-            activated_at: "2026-12-03T00:00:00Z".into(),
-            time_source: "lmml/system-clock/v1".into(),
-            package_hash: hash.clone(),
-            authorization_id: "authorization-1".into(),
-            authorization_sequence: 2,
-            activation_sequence: 4,
-            signing_key_id: "operator-1".into(),
-            signing_scope: "operator-activation".into(),
-            public_key_fingerprint: hash.clone(),
-            trust_root_epoch: 1,
-            revocation_state_hash: hash,
-            signing_algorithm: "ed25519".into(),
-            signature_hex: "signature".into(),
-        };
-        store_qualification_activation_anchor(&anchor_path, &activation).expect("store anchor");
-        assert!(store_qualification_activation_anchor(&anchor_path, &activation).is_ok());
-        let mut replay = activation.clone();
-        replay.activation_sequence = 3;
-        assert!(store_qualification_activation_anchor(&anchor_path, &replay).is_err());
-        let mut corrupted: QualificationActivationAnchor =
-            load_qualification_activation_anchor(&anchor_path).expect("load anchor");
-        corrupted.highest_sequence = 1;
-        fs::write(
-            &anchor_path,
-            serde_json::to_vec(&corrupted).expect("serialize"),
-        )
-        .expect("corrupt anchor");
-        assert!(store_qualification_activation_anchor(&anchor_path, &activation).is_err());
-    }
-
-    #[test]
-    fn activation_sequence_is_allocated_by_the_anchor() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let anchor_path = directory.path().join("activation.anchor.json");
-        let package_hash = Hash256::parse("c".repeat(64)).expect("hash");
-        let revocation_hash = Hash256::parse("d".repeat(64)).expect("hash");
-        let mut initial = QualificationActivationAnchor {
-            schema_version: crate::SCHEMA_VERSION,
-            highest_sequence: 0,
-            package_hash: zero_hash(),
-            authorization_sequence: 0,
-            trust_root_epoch: 1,
-            revocation_state_hash: revocation_hash.clone(),
-            signer_key_id: "operator-1".into(),
-            signer_fingerprint: revocation_hash.clone(),
-            signer_scope: "operator-activation-anchor".into(),
-            state_hash: zero_hash(),
-        };
-        initial.state_hash = initial.content_hash().expect("initial anchor hash");
-        fs::write(
-            &anchor_path,
-            serde_json::to_vec(&initial).expect("serialize initial"),
-        )
-        .expect("initialize anchor fixture");
-
-        assert_eq!(
-            allocate_qualification_activation_sequence(
-                &anchor_path,
-                &package_hash,
-                1,
-                1,
-                &revocation_hash,
-            )
-            .expect("first allocation"),
-            1
-        );
-        assert_eq!(
-            allocate_qualification_activation_sequence(
-                &anchor_path,
-                &package_hash,
-                1,
-                1,
-                &revocation_hash,
-            )
-            .expect("second allocation"),
-            2
-        );
-    }
-
-    #[test]
     fn rollback_is_exactly_once_and_quarantines_receipts() {
         let directory = tempfile::tempdir().expect("tempdir");
         let receipt = directory.path().join("result.json");
@@ -1728,6 +1017,8 @@ mod tests {
                 .expect("replay"),
             Some("released".into())
         );
+        assert!(QualificationJournalStore::open(&journal_path, &anchor_path, 6, 3).is_err());
+        drop(recovered);
         assert!(QualificationJournalStore::open(&journal_path, &anchor_path, 6, 3).is_err());
         fs::write(&journal_path, b"corrupt").expect("corrupt");
         assert!(QualificationJournalStore::open(&journal_path, &anchor_path, 7, 3).is_err());

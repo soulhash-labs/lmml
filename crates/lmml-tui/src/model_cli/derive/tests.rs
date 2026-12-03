@@ -115,19 +115,58 @@ async fn streamed_process_reports_success_and_failure_tail() {
 #[cfg(unix)]
 #[tokio::test]
 async fn quantizer_preflight_rejects_unadvertised_quantization() {
+    // Exec a stable interpreter, not a just-written executable: a concurrent
+    // fork can retain a writable descriptor until exec and cause ETXTBSY.
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        tasks.spawn(async {
+            for (help, quant, expected) in [
+                ("printf 'Q8_0 F16\\n'", QuantizationArg::Q8_0, true),
+                (
+                    "printf 'Q8_0 F16\\n' >&2; exit 1",
+                    QuantizationArg::Q6K,
+                    false,
+                ),
+                ("printf 'Q6_K\\n' >&2; exit 1", QuantizationArg::Q6K, true),
+                (
+                    "printf 'NOT_Q8_0 Q8_0_EXTRA\\n'",
+                    QuantizationArg::Q8_0,
+                    false,
+                ),
+            ] {
+                let result =
+                    probe_quantizer_help(Command::new("/bin/sh").args(["-c", help]), quant)
+                        .await
+                        .expect("probe subprocess");
+                assert_eq!(result, expected);
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.expect("parallel probe");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn quantizer_busy_executable_is_an_io_failure_not_unsupported_quantization() {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let quantizer = dir.path().join("llama-quantize");
-    std::fs::write(&quantizer, "#!/bin/sh\necho 'Q8_0 F16'\n").expect("quantizer");
-    let mut permissions = std::fs::metadata(&quantizer)
-        .expect("metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&quantizer, permissions).expect("permissions");
-
-    assert!(quantizer_supports(&quantizer, QuantizationArg::Q8_0).await);
-    assert!(!quantizer_supports(&quantizer, QuantizationArg::Q6K).await);
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("busy-quantizer");
+    // Model the writable descriptor retained by another concurrent process.
+    let mut writer = std::fs::File::create(&path).expect("writer");
+    writer
+        .write_all(b"#!/bin/sh\nprintf 'Q8_0\\n'\n")
+        .expect("script");
+    writer
+        .set_permissions(std::fs::Permissions::from_mode(0o755))
+        .expect("executable");
+    let error = quantizer_supports(&path, QuantizationArg::Q8_0)
+        .await
+        .expect_err("writer prevents exec");
+    assert_eq!(error.raw_os_error(), Some(26)); // Linux ETXTBSY.
+    drop(writer);
 }
 
 #[tokio::test]

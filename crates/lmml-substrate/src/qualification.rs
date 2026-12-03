@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
-use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::{
     validate_approval_trust_root, ArtifactManifest, Hash256, ModelRepresentation, SubstrateError,
@@ -18,6 +18,9 @@ use crate::{
 };
 
 const QUALIFICATION_DOMAIN: &str = "lmml-runtime-qualification-v1";
+
+mod input_verification;
+pub use input_verification::*;
 
 /// Receipt classes required before a controlled qualification can be reviewed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -158,14 +161,17 @@ pub fn validate_qualification_activation_time(
     let activated = OffsetDateTime::parse(activated_at, &Rfc3339).map_err(|_| {
         SubstrateError::InvalidApprovalContract("activation timestamp is invalid".into())
     })?;
-    let skew = Duration::seconds(policy.max_clock_skew_seconds as i64);
-    if activated > now + skew || issued > now + skew || activated < issued - skew {
+    let skew = i128::from(policy.max_clock_skew_seconds) * 1_000_000_000;
+    if (activated - now).whole_nanoseconds() > skew
+        || (issued - now).whole_nanoseconds() > skew
+        || (issued - activated).whole_nanoseconds() > skew
+    {
         return Err(SubstrateError::InvalidApprovalContract(
             "qualification timestamp exceeds trusted clock-skew policy".into(),
         ));
     }
     let age = now - activated;
-    if age > Duration::seconds(policy.max_activation_age_seconds as i64) {
+    if age.whole_nanoseconds() > i128::from(policy.max_activation_age_seconds) * 1_000_000_000 {
         return Err(SubstrateError::InvalidApprovalContract(
             "qualification activation exceeds trusted age policy".into(),
         ));
@@ -213,6 +219,12 @@ pub struct QualificationCmioBinding {
     pub signer_key_id: String,
     /// CMIO signer public-key fingerprint.
     pub signer_fingerprint: Hash256,
+    /// CMIO key epoch covered by the admission signature.
+    pub signer_epoch: u64,
+    /// Authorized signing scope covered by the admission signature.
+    pub signing_scope: String,
+    /// Current CMIO revocation-state identity covered by the signature.
+    pub revocation_state_hash: Hash256,
     /// CMIO receipt schema identity.
     pub receipt_schema: String,
     /// Domain-separated payload hash.
@@ -233,8 +245,11 @@ pub fn verify_qualification_cmio_binding(
         || binding.resource_admission_receipt_id.trim().is_empty()
         || binding.signer_key_id != trust_root.key_id
         || binding.signer_fingerprint != crate::sha256_data(trust_root.public_key_hex.as_bytes())
-        || binding.receipt_schema.trim().is_empty()
-        || binding.expires_at.trim().is_empty()
+        || binding.signer_epoch != trust_root.key_epoch
+        || binding.signing_scope != "cmio_admission"
+        || binding.revocation_state_hash == zero_hash()
+        || binding.receipt_schema != "cmio-admission-v1"
+        || OffsetDateTime::parse(&binding.expires_at, &Rfc3339).is_err()
         || binding.signature_hex.trim().is_empty()
         || binding.canonical_payload_hash == zero_hash()
         || [
@@ -282,6 +297,13 @@ pub fn sign_qualification_cmio_binding(
     }
     binding.signer_key_id = trust_root.key_id.clone();
     binding.signer_fingerprint = expected;
+    binding.signer_epoch = trust_root.key_epoch;
+    binding.signing_scope = "cmio_admission".into();
+    if binding.revocation_state_hash == zero_hash() {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "CMIO revocation state is missing".into(),
+        ));
+    }
     binding.signature_hex.clear();
     let mut unsigned = binding.clone();
     unsigned.canonical_payload_hash = zero_hash();
@@ -349,6 +371,10 @@ pub struct QualificationActivationBinding {
     pub gateway_id: String,
     /// Runtime lease identity.
     pub lease_id: String,
+    /// Exact reserved resource identity; legacy incomplete bindings fail closed.
+    pub reservation_id: String,
+    /// Runtime authorization identity, not only its sequence.
+    pub authorization_id: String,
     /// Authorization sequence shared by both surfaces.
     pub authorization_sequence: u64,
 }
@@ -362,6 +388,8 @@ pub fn validate_qualification_activation_binding(
         || binding.package_hash == zero_hash()
         || binding.gateway_id.trim().is_empty()
         || binding.lease_id.trim().is_empty()
+        || binding.reservation_id.trim().is_empty()
+        || binding.authorization_id.trim().is_empty()
         || binding.authorization_sequence == 0
     {
         return Err(SubstrateError::InvalidApprovalContract(
@@ -1074,7 +1102,7 @@ fn hex_decode(value: &str) -> Result<Vec<u8>, SubstrateError> {
 mod tests {
     use super::*;
 
-    fn authorization(key_id: &str) -> RuntimeQualificationAuthorization {
+    pub(super) fn authorization(key_id: &str) -> RuntimeQualificationAuthorization {
         let required_receipts = [
             QualificationReceiptKind::Configuration,
             QualificationReceiptKind::Correctness,
@@ -1200,6 +1228,9 @@ mod tests {
             resource_admission_receipt_id: "receipt-1".into(),
             signer_key_id: String::new(),
             signer_fingerprint: zero_hash(),
+            signer_epoch: root.key_epoch,
+            signing_scope: "cmio_admission".into(),
+            revocation_state_hash: Hash256::parse("a".repeat(64)).expect("hash"),
             receipt_schema: "cmio-admission-v1".into(),
             canonical_payload_hash: zero_hash(),
             signature_hex: String::new(),

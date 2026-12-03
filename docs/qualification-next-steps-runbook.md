@@ -77,6 +77,8 @@ Run the exact installed command:
 ```bash
 lmml model qualification-preflight \
   --package /absolute/path/to/package.json \
+  --authority /protected/operator/qualification-authority.json \
+  --evidence /protected/operator/qualification-evidence.json \
   --require-activation \
   --activation-anchor /absolute/path/to/activation-anchor.json \
   --json
@@ -93,6 +95,39 @@ Static preflight must verify:
 - Secret exclusion from argv, templates, environment, and snapshot metadata.
 - CMIO reservation ownership, expiry, and exact artifact/runtime bindings.
 - Operator activation package and authorization binding.
+
+`--authority` is independently provisioned operator state, never an authority
+exported by the package submitter. It pins the runtime, operator, and CMIO public
+roots, the current authorization/revocation anchor, the operator revocation hash,
+the signed activation-initialization hash, and the latest committed activation
+state hash. Protect this store independently from the mutable activation anchor;
+restoring both together defeats any local anti-rollback comparison.
+
+`--evidence` uses `QualificationStaticEvidence`: the canonical content-addressed
+snapshot root and deployment inventory, relative artifact/executable paths, and
+current CMIO state exported from trusted admission/resource stores. Preflight
+reopens and hashes the entire inventory and declared loader closure. A signed
+receipt alone is not evidence that the reservation is still active. Do not copy
+the package's own CMIO claims into this current-state evidence.
+
+Package signing now includes a separate `LMML/QUALIFICATION-PACKAGE/v1`
+signature over the complete unsigned package identity. Old packages lacking it
+must be reviewed and signed again; recomputing the package hash is insufficient.
+Legacy unsigned activation-anchor files are rejected and must not be upgraded by
+inventing an initialization signature. Provision a reviewed signed initialization
+and retain its public root and signature in the anchor document.
+
+Activation allocates, signs, and commits under one OS lock. Its output reports
+`activation_state_hash`; explicitly commit that value to the independently
+protected authority store before preflight. A crash before that operator commit
+blocks preflight. Only the exact current activation is accepted. Runtime and
+operator key epochs and revocation identities are independent.
+
+Recovery writes an immutable recovery plan and durable journal intent before
+moving any receipt. Each quarantined file is hash-checked and published without
+overwriting another file. Restart reconciles interrupted copy/removal and terminal
+state publication. A quarantine conflict retains the plan and source paths,
+records `quarantine_failed`, and requires operator review rather than silent retry.
 - CMIO admission signer, verification key, schema, placement-plan hash,
   reservation-state hash, resource-snapshot hash, expiry, artifact hash, and
   runtime hash.
