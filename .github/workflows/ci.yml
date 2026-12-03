@@ -24,7 +24,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test lmml-api
         run: cargo test -p lmml-api -- --test-threads=1
@@ -79,3 +79,36 @@ jobs:
 
       - name: Test workspace docs
         run: cargo test --workspace --doc
+
+      - name: Test complete workspace in parallel
+        run: cargo test --workspace --locked
+
+  publication-rejection:
+    name: Native publication rejection (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify native rejection tests are discovered
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p lmml-substrate --lib qualification_tx::publication::platform_tests::native_non_linux_ -- --list | tee native-publication-tests.txt
+          for case in new_store existing_bundle interrupted_publication; do
+            grep -Fx "qualification_tx::publication::platform_tests::native_non_linux_${case}_is_rejected: test" native-publication-tests.txt
+          done
+
+      - name: Test native refusal without filesystem mutation
+        run: cargo test --locked -p lmml-substrate --lib qualification_tx::publication::platform_tests::native_non_linux_

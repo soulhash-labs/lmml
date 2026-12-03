@@ -201,42 +201,92 @@ fn publish_files_for_platform(
 mod platform_tests {
     use super::*;
 
-    #[test]
-    fn unsupported_platform_refuses_new_and_existing_entries_without_writes() {
+    fn inventory(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in fs::read_dir(directory).expect("read fixture") {
+                let path = entry.expect("fixture entry").path();
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("relative path")
+                    .to_path_buf();
+                if path.is_dir() {
+                    entries.insert(relative, None);
+                    visit(root, &path, entries);
+                } else {
+                    entries.insert(relative, Some(fs::read(path).expect("fixture bytes")));
+                }
+            }
+        }
+        let mut entries = BTreeMap::new();
+        visit(root, root, &mut entries);
+        entries
+    }
+
+    fn assert_refusal_without_writes(
+        layout: &str,
+        publish: impl FnOnce(&Path, &BTreeMap<&str, Vec<u8>>) -> Result<(), SubstrateError>,
+    ) {
         let root = tempfile::tempdir().expect("root");
-        let files = BTreeMap::from([("package", b"fixture".to_vec())]);
-        for exists in [false, true] {
-            if exists {
-                fs::create_dir(root.path().join("hash")).expect("existing entry");
-                fs::write(root.path().join("hash/package"), b"fixture").expect("package");
+        let files = BTreeMap::from([
+            ("package.json", b"fixture-package".to_vec()),
+            ("authorization.sig", b"fixture-authorization".to_vec()),
+            ("package-signature.json", b"fixture-signature".to_vec()),
+            ("assembly.json", b"fixture-receipt".to_vec()),
+        ]);
+        match layout {
+            "new" => {}
+            "existing" => {
+                let bundle = root.path().join("hash");
+                fs::create_dir(&bundle).expect("existing bundle");
+                for (name, bytes) in &files {
+                    fs::write(bundle.join(name), bytes).expect("bundle member");
+                }
             }
-            let error = publish_files_for_platform(root.path(), "hash", &files, false, || {
-                panic!("no writes permitted")
-            })
-            .expect_err("unsupported");
-            assert!(error.to_string().contains("unsupported on this platform"));
-            assert!(!root.path().join(".publication.lock").exists());
-            assert_eq!(
-                fs::read_dir(root.path()).expect("directory").count(),
-                usize::from(exists)
-            );
-            if exists {
-                assert_eq!(
-                    fs::read(root.path().join("hash/package")).expect("bytes"),
-                    b"fixture"
-                );
+            "interrupted" => {
+                let staging = root.path().join(".package-interrupted");
+                fs::create_dir(&staging).expect("staging");
+                fs::write(staging.join("package.json"), b"partial").expect("partial write");
+                fs::write(root.path().join(".publication.lock"), b"preserve-lock")
+                    .expect("lock fixture");
+                fs::create_dir(root.path().join("hash")).expect("incomplete final bundle");
             }
+            other => panic!("unknown fixture layout: {other}"),
+        }
+        let before = inventory(root.path());
+        let error = publish(root.path(), &files).expect_err("unsupported");
+        assert!(error.to_string().contains("unsupported on this platform"));
+        assert_eq!(inventory(root.path()), before, "modified {layout} store");
+    }
+
+    #[test]
+    fn unsupported_platform_refuses_new_existing_and_interrupted_entries_without_writes() {
+        for layout in ["new", "existing", "interrupted"] {
+            assert_refusal_without_writes(layout, |root, files| {
+                publish_files_for_platform(root, "hash", files, false, || {
+                    panic!("no writes permitted")
+                })
+            });
         }
     }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn native_non_linux_publication_is_explicitly_unsupported() {
-        let root = tempfile::tempdir().expect("root");
-        let files = BTreeMap::from([("package", b"fixture".to_vec())]);
-        let error = publish_files(root.path(), "hash", &files).expect_err("unsupported");
-        assert!(error.to_string().contains("unsupported on this platform"));
-        assert_eq!(fs::read_dir(root.path()).expect("directory").count(), 0);
+    fn native_non_linux_new_store_is_rejected() {
+        assert_refusal_without_writes("new", |root, files| publish_files(root, "hash", files));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn native_non_linux_existing_bundle_is_rejected() {
+        assert_refusal_without_writes("existing", |root, files| publish_files(root, "hash", files));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn native_non_linux_interrupted_publication_is_rejected() {
+        assert_refusal_without_writes("interrupted", |root, files| {
+            publish_files(root, "hash", files)
+        });
     }
 }
 

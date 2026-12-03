@@ -232,8 +232,10 @@ exist with mode 0700. Linux publication uses a private staging directory,
 file/directory sync, an exclusive writer lock, and an atomic no-replace rename.
 Other platforms fail explicitly until an equivalent primitive is implemented.
 Unsupported-platform refusal occurs before filesystem writes, even for retries
-of existing bundles. Tests exercise this branch on Linux; a native non-Linux
-test also covers the production dispatcher when run on that platform.
+of existing bundles. Tests exercise this branch on Linux; native non-Linux
+tests cover the production dispatcher for new stores, complete existing bundles,
+and interrupted staging/final entries. Each case checks the complete fixture
+inventory and bytes remain unchanged.
 An exact retry validates all bundle bytes; partial or conflicting entries fail.
 The deterministic assembly record is outside the package hash preimage and is
 not a signed runtime result or qualification receipt. Operator activation remains
@@ -254,6 +256,19 @@ This tests the transport contract, not real llama.cpp isolation. Unix socket
 transport is not yet implemented. Backend authentication, effective listener
 ownership, the serving activation transaction, and continuous revocation must
 still be verified in the explicitly authorized live slice.
+
+### CI evidence boundary
+
+The CI workflow includes a full parallel Linux workspace run and native
+publication-rejection jobs on `macos-latest` and `windows-latest`. Native jobs
+first require discovery of all three named rejection tests; an empty test filter
+must not pass as evidence. They test refusal only, not publication support or
+inference compatibility on those platforms.
+
+Workflow configuration is not execution evidence. Record the commit, runner,
+job URL, and outcome after each native job actually completes. Until then, native
+results remain pending even when local Linux fixtures and static checks pass.
+No CI success grants package activation, a serving lease, or production routing.
 
 Stop without retry when any of these occur:
 
