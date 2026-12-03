@@ -245,11 +245,23 @@ mod tests {
 
     use super::*;
 
+    fn snapshot_app() -> App {
+        let mut state = lmml_state::AppState::default();
+        state.build.source_dir = PathBuf::from("/home/tester/.local/share/lmml/llama.cpp");
+        state.build.binary = state.build.source_dir.join("build/bin/llama-server");
+        state.build.prism.source_dir = PathBuf::from("/home/tester/.local/share/lmml/prism.cpp");
+        state.build.prism.binary = state.build.prism.source_dir.join("build/bin/llama-server");
+        state.model.models_dir = PathBuf::from("/home/tester/.local/share/lmml/models");
+        let mut app = App::new_with_state(state);
+        app.state_save_path = Some(PathBuf::from("/home/tester/.config/lmml/state.toml"));
+        app
+    }
+
     #[test]
     fn renders_each_tab_and_help_overlay() {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::default();
+        let mut app = snapshot_app();
 
         for tab in Tab::ALL {
             app.active_tab = tab;
@@ -272,7 +284,7 @@ mod tests {
 
     #[test]
     fn snapshots_detect_states() {
-        let mut app = App::default();
+        let mut app = snapshot_app();
         app.active_tab = Tab::Detect;
         insta::assert_snapshot!("detect_fresh", render_app(&app));
 
@@ -294,7 +306,7 @@ mod tests {
 
     #[test]
     fn snapshots_build_states() {
-        let mut app = App::default();
+        let mut app = snapshot_app();
         app.active_tab = Tab::Build;
         insta::assert_snapshot!("build_idle", render_app(&app));
 
@@ -329,7 +341,7 @@ mod tests {
 
     #[test]
     fn snapshots_models_states() {
-        let mut app = App::default();
+        let mut app = snapshot_app();
         app.active_tab = Tab::Models;
         insta::assert_snapshot!("models_empty", render_app(&app));
 
@@ -387,7 +399,7 @@ mod tests {
 
     #[test]
     fn snapshots_server_states() {
-        let mut app = App::default();
+        let mut app = snapshot_app();
         app.active_tab = Tab::Server;
         insta::assert_snapshot!("server_stopped", render_app(&app));
 
@@ -416,7 +428,7 @@ mod tests {
 
     #[test]
     fn snapshots_settings_and_overlays() {
-        let mut app = App::default();
+        let mut app = snapshot_app();
         app.active_tab = Tab::Settings;
         insta::assert_snapshot!("settings_default", render_app(&app));
 
@@ -478,16 +490,8 @@ mod tests {
         normalize_snapshot(terminal.backend().to_string())
     }
 
-    fn normalize_snapshot(mut rendered: String) -> String {
-        if let Some(home) = std::env::var_os("HOME").and_then(|home| home.into_string().ok()) {
-            rendered = rendered.replace(&home, "$HOME");
-        }
-        if let Some(userprofile) =
-            std::env::var_os("USERPROFILE").and_then(|home| home.into_string().ok())
-        {
-            rendered = rendered.replace(&userprofile, "$USERPROFILE");
-        }
-        rendered
+    fn normalize_snapshot(rendered: String) -> String {
+        rendered.replace("/home/tester", "$HOME")
     }
 
     fn healthy_profile() -> SystemProfile {
@@ -550,7 +554,7 @@ mod tests {
             },
             disk: DiskInfo {
                 available_bytes: 200 * 1024 * 1024 * 1024,
-                path: PathBuf::from("/home/angelo/repos/lmml"),
+                path: PathBuf::from("/home/tester/repos/lmml"),
             },
         }
     }

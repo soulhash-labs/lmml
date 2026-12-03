@@ -14,7 +14,10 @@ pub fn render(area: Rect, app: &App, frame: &mut Frame) {
         Line::from("Up/Down select. e edits. Space toggles. s saves. p probes flags."),
         Line::from(format!(
             "State path: {}",
-            lmml_state::AppState::path().display()
+            app.state_save_path
+                .clone()
+                .unwrap_or_else(lmml_state::AppState::path)
+                .display()
         )),
         Line::from(""),
     ];

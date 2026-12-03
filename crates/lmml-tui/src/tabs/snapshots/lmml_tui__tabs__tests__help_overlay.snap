@@ -8,7 +8,7 @@ expression: render_app(&app)
 "└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
 "┌Settings────────────────────────────────────────┐┌Compatibility─────────────────────────────────────────────┐"
 "│Up/Down select. e edits. Space toggles. s saves.││Binary: $HOME/.local/share/lmml/llama.cpp/build/bin│"
-"│State path: /home/an┌Help──────────────────────────────────────────────────────────────┐                    │"
+"│State path: /home/te┌Help──────────────────────────────────────────────────────────────┐                    │"
 "│                    │1-5        switch tabs                                            │                    │"
 "│  build_runtime upst│Tab        next tab                                               │                    │"
 "│  runtime       auto│Shift+Tab  previous tab                                           │                    │"
