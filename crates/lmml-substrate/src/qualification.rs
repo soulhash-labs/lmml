@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -99,6 +99,50 @@ pub struct QualificationPolicyReference {
     pub policy_hash: Hash256,
 }
 
+/// Versioned clock policy used for operator activation timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationTrustedTimePolicy {
+    /// Policy schema version.
+    pub schema_version: u32,
+    /// Stable policy identity.
+    pub policy_id: String,
+    /// Trusted timestamp source identifier.
+    pub time_source: String,
+    /// Maximum accepted local clock skew.
+    pub max_clock_skew_seconds: u64,
+    /// Maximum age of an activation at preflight.
+    pub max_activation_age_seconds: u64,
+    /// Hash of the policy's canonical content.
+    pub policy_hash: Hash256,
+}
+
+/// Validate a trusted-time policy before it can authorize activation.
+pub fn validate_qualification_time_policy(
+    policy: &QualificationTrustedTimePolicy,
+) -> Result<(), SubstrateError> {
+    if policy.schema_version != SCHEMA_VERSION
+        || policy.policy_id.trim().is_empty()
+        || policy.time_source.trim().is_empty()
+        || policy.max_clock_skew_seconds == 0
+        || policy.max_activation_age_seconds == 0
+        || policy.policy_hash == zero_hash()
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "trusted-time policy is incomplete".into(),
+        ));
+    }
+    let mut unsigned = policy.clone();
+    unsigned.policy_hash = zero_hash();
+    let payload = serde_json::to_vec(&unsigned)
+        .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?;
+    if policy.policy_hash != crate::sha256_data(&payload) {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "trusted-time policy hash is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Secret-handling policy for captured runtime inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QualificationSecretPolicy {
@@ -113,12 +157,118 @@ pub struct QualificationSecretPolicy {
 /// Optional CMIO binding for a scheduled qualification request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QualificationCmioBinding {
+    /// Binding schema version.
+    pub schema_version: u32,
     /// Placement plan selected by CMIO.
     pub placement_plan_id: String,
+    /// Immutable placement plan hash.
+    pub placement_plan_hash: Hash256,
     /// Atomic reservation held for the run.
     pub reservation_id: String,
+    /// Reservation state hash at admission.
+    pub reservation_state_hash: Hash256,
+    /// Resource snapshot hash used for admission.
+    pub resource_snapshot_hash: Hash256,
+    /// Artifact hash bound by the admission receipt.
+    pub artifact_hash: Hash256,
+    /// Runtime hash bound by the admission receipt.
+    pub runtime_hash: Hash256,
+    /// Hardware target hash bound by the admission receipt.
+    pub hardware_target_hash: Hash256,
+    /// RFC3339 reservation expiry.
+    pub expires_at: String,
     /// Signed resource-admission receipt identity.
     pub resource_admission_receipt_id: String,
+    /// CMIO signer key identity.
+    pub signer_key_id: String,
+    /// CMIO signer public-key fingerprint.
+    pub signer_fingerprint: Hash256,
+    /// CMIO receipt schema identity.
+    pub receipt_schema: String,
+    /// Domain-separated payload hash.
+    pub canonical_payload_hash: Hash256,
+    /// Detached Ed25519 signature over the binding.
+    pub signature_hex: String,
+}
+
+/// Verify a signed CMIO admission binding without contacting CMIO.
+pub fn verify_qualification_cmio_binding(
+    binding: &QualificationCmioBinding,
+    trust_root: &crate::ApprovalTrustRoot,
+) -> Result<(), SubstrateError> {
+    validate_approval_trust_root(trust_root)?;
+    if binding.schema_version != SCHEMA_VERSION
+        || binding.placement_plan_id.trim().is_empty()
+        || binding.reservation_id.trim().is_empty()
+        || binding.resource_admission_receipt_id.trim().is_empty()
+        || binding.signer_key_id != trust_root.key_id
+        || binding.signer_fingerprint != crate::sha256_data(trust_root.public_key_hex.as_bytes())
+        || binding.receipt_schema.trim().is_empty()
+        || binding.expires_at.trim().is_empty()
+        || binding.signature_hex.trim().is_empty()
+        || binding.canonical_payload_hash == zero_hash()
+        || [
+            &binding.placement_plan_hash,
+            &binding.reservation_state_hash,
+            &binding.resource_snapshot_hash,
+            &binding.artifact_hash,
+            &binding.runtime_hash,
+            &binding.hardware_target_hash,
+        ]
+        .iter()
+        .any(|hash| **hash == zero_hash())
+    {
+        return Err(SubstrateError::InvalidApprovalContract(
+            "CMIO admission binding is incomplete".into(),
+        ));
+    }
+    let mut unsigned = binding.clone();
+    unsigned.signature_hex.clear();
+    unsigned.canonical_payload_hash = zero_hash();
+    let payload = cmio_binding_payload(&unsigned)?;
+    if binding.canonical_payload_hash != crate::sha256_data(&payload) {
+        return Err(SubstrateError::ApprovalSignatureInvalid);
+    }
+    let public_key = hex_decode(&trust_root.public_key_hex)?;
+    let signature = hex_decode(&binding.signature_hex)?;
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&cmio_binding_payload(binding)?, &signature)
+        .map_err(|_| SubstrateError::ApprovalSignatureInvalid)
+}
+
+/// Sign a CMIO admission binding with the protected CMIO signer key.
+pub fn sign_qualification_cmio_binding(
+    binding: &mut QualificationCmioBinding,
+    trust_root: &crate::ApprovalTrustRoot,
+    pkcs8_private_key: &[u8],
+) -> Result<(), SubstrateError> {
+    validate_approval_trust_root(trust_root)?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key)
+        .map_err(|_| SubstrateError::InvalidApprovalContract("invalid CMIO signing key".into()))?;
+    let fingerprint = crate::sha256_data(hex_encode(pair.public_key().as_ref()).as_bytes());
+    let expected = crate::sha256_data(trust_root.public_key_hex.as_bytes());
+    if fingerprint != expected {
+        return Err(SubstrateError::ApprovalSignatureInvalid);
+    }
+    binding.signer_key_id = trust_root.key_id.clone();
+    binding.signer_fingerprint = expected;
+    binding.signature_hex.clear();
+    let mut unsigned = binding.clone();
+    unsigned.canonical_payload_hash = zero_hash();
+    binding.canonical_payload_hash = crate::sha256_data(&cmio_binding_payload(&unsigned)?);
+    binding.signature_hex = hex_encode(pair.sign(&cmio_binding_payload(binding)?).as_ref());
+    Ok(())
+}
+
+fn cmio_binding_payload(binding: &QualificationCmioBinding) -> Result<Vec<u8>, SubstrateError> {
+    let mut unsigned = binding.clone();
+    unsigned.signature_hex.clear();
+    let mut payload = b"LMML/CMIO-ADMISSION/v1".to_vec();
+    payload.extend(
+        serde_json::to_vec(&unsigned)
+            .map_err(|error| SubstrateError::InvalidApprovalContract(error.to_string()))?,
+    );
+    Ok(payload)
 }
 
 /// Identity recorded when the attested runtime process starts.
@@ -570,6 +720,8 @@ pub struct RuntimeQualificationAuthorization {
     pub reviewer_id: String,
     /// Trust-root key identity used to sign this authorization.
     pub signing_key_id: String,
+    /// Scope authorized for the runtime authorization signer.
+    pub signing_scope: String,
     /// Monotonic authorization sequence.
     pub sequence: u64,
     /// RFC3339 issuance timestamp.
@@ -697,6 +849,7 @@ pub fn sign_runtime_qualification_authorization(
     validate_authorization_fields(authorization)?;
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key)
         .map_err(|_| SubstrateError::InvalidApprovalContract("invalid signing key".into()))?;
+    authorization.signing_scope = "runtime-authorization".into();
     let mut unsigned = authorization.clone();
     unsigned.signature_hex.clear();
     unsigned.canonical_payload_hash = zero_hash();
@@ -715,6 +868,7 @@ pub fn verify_runtime_qualification_authorization(
     validate_approval_trust_root(trust_root)?;
     if authorization.signature_hex.is_empty()
         || authorization.signing_key_id != trust_root.key_id
+        || authorization.signing_scope != "runtime-authorization"
         || authorization.receipt_policy.signing_key_id != trust_root.key_id
         || authorization.trust_root_epoch != trust_root.key_epoch
     {
@@ -921,6 +1075,7 @@ mod tests {
             },
             reviewer_id: "operator".into(),
             signing_key_id: key_id.into(),
+            signing_scope: "runtime-authorization".into(),
             sequence: 1,
             issued_at: "2026-12-02T00:00:00Z".into(),
             signature_hex: String::new(),
@@ -995,6 +1150,52 @@ mod tests {
         assert!(
             sign_runtime_qualification_authorization(&mut authorization, &private_key).is_err()
         );
+    }
+
+    #[test]
+    fn cmio_binding_requires_a_signed_exact_resource_admission() {
+        let (root, private_key) = crate::generate_approval_trust_root("cmio-key").expect("root");
+        let hash = Hash256::parse("a".repeat(64)).expect("hash");
+        let mut binding = QualificationCmioBinding {
+            schema_version: SCHEMA_VERSION,
+            placement_plan_id: "plan-1".into(),
+            placement_plan_hash: hash.clone(),
+            reservation_id: "reservation-1".into(),
+            reservation_state_hash: hash.clone(),
+            resource_snapshot_hash: hash.clone(),
+            artifact_hash: hash.clone(),
+            runtime_hash: hash.clone(),
+            hardware_target_hash: hash,
+            expires_at: "2026-12-04T00:00:00Z".into(),
+            resource_admission_receipt_id: "receipt-1".into(),
+            signer_key_id: String::new(),
+            signer_fingerprint: zero_hash(),
+            receipt_schema: "cmio-admission-v1".into(),
+            canonical_payload_hash: zero_hash(),
+            signature_hex: String::new(),
+        };
+        sign_qualification_cmio_binding(&mut binding, &root, &private_key).expect("sign");
+        verify_qualification_cmio_binding(&binding, &root).expect("verify");
+        binding.resource_snapshot_hash = Hash256::parse("b".repeat(64)).expect("hash");
+        assert!(verify_qualification_cmio_binding(&binding, &root).is_err());
+    }
+
+    #[test]
+    fn trusted_time_policy_is_hashed_and_versioned() {
+        let mut policy = QualificationTrustedTimePolicy {
+            schema_version: SCHEMA_VERSION,
+            policy_id: "time-v1".into(),
+            time_source: "lmml/system-clock/v1".into(),
+            max_clock_skew_seconds: 300,
+            max_activation_age_seconds: 3600,
+            policy_hash: zero_hash(),
+        };
+        let mut unsigned = policy.clone();
+        unsigned.policy_hash = zero_hash();
+        policy.policy_hash = crate::sha256_data(&serde_json::to_vec(&unsigned).expect("serialize"));
+        validate_qualification_time_policy(&policy).expect("valid policy");
+        policy.max_clock_skew_seconds = 0;
+        assert!(validate_qualification_time_policy(&policy).is_err());
     }
 
     #[test]

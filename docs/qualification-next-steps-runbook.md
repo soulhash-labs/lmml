@@ -18,19 +18,57 @@ Collect these immutable inputs:
    signed admission receipt.
 6. Operator activation record signed against the final package hash.
 
-Do not use the schema-v1 candidate manifest as a substitute. Do not pass a
-private signing key through the CLI, environment, package, or logs.
+Do not use the schema-v1 candidate manifest as a substitute. Runtime
+authorization and operator activation use separate signer key IDs and scopes.
+CLI operations accept only a protected `--signing-key-ref` resolved by a
+keyring, TPM, signing agent, or protected file descriptor. They never accept
+private-key material or a private-key path through arguments, environment,
+package, or logs.
 
 The package builder must:
 
 - Rehash every artifact and runtime input.
-- Reuse one immutable deployment snapshot.
+- Publish one immutable deployment snapshot before runtime attestation.
+- Attest the executable, libraries, argv, and policies from that final
+  snapshot; never attest source paths and then substitute a snapshot.
 - Compute the package hash from the canonical unsigned envelope with package
   hash, signatures, and signature metadata excluded.
 - Sign runtime authorization and operator activation with their distinct
   domain-separated payloads.
 - Store the package under its content-addressed hash.
 - Reopen the stored package and verify it byte-for-byte.
+- Allocate activation sequences atomically from the external activation
+  anchor. Callers cannot supply sequence numbers.
+- Generate activation timestamps inside LMML or the protected signing
+  service, recording the trusted time source and clock-skew policy.
+- Initialize an activation anchor only through exclusive creation of a signed
+  initialization record; an existing anchor cannot be reinitialized.
+
+Sign and activate through protected signer references:
+
+```bash
+lmml model qualification-package-sign \
+  --package /absolute/path/to/unsigned-package.json \
+  --trust-root /absolute/path/to/trust-root.json \
+  --signing-key-ref fd:3 \
+  --store-dir /absolute/path/to/package-store
+
+lmml model qualification-package-activate \
+  --package /absolute/path/to/package-store/<package-hash>/package.json \
+  --trust-root /absolute/path/to/trust-root.json \
+  --operator-trust-root /absolute/path/to/operator-trust-root.json \
+  --signing-key-ref fd:4 \
+  --activation-id controlled-run-001 \
+  --operator-id operator-1 \
+  --activation-anchor /absolute/path/to/activation-anchor.json \
+  --output /absolute/path/to/activated-package.json
+```
+
+`fd:<n>` is the preferred reference. The explicit `file:<path>` form is
+available only for a configured protected-file signer backend; a bare path,
+raw key, or caller-supplied activation sequence is rejected. LMML allocates
+the next activation sequence while holding the anchor lock and generates the
+activation timestamp itself.
 
 ## Phase 2: Static preflight
 
@@ -55,6 +93,9 @@ Static preflight must verify:
 - Secret exclusion from argv, templates, environment, and snapshot metadata.
 - CMIO reservation ownership, expiry, and exact artifact/runtime bindings.
 - Operator activation package and authorization binding.
+- CMIO admission signer, verification key, schema, placement-plan hash,
+  reservation-state hash, resource-snapshot hash, expiry, artifact hash, and
+  runtime hash.
 
 Static preflight must not probe hardware, open sockets, contact a gateway, or
 start a process. A failure stops the workflow without changing the runtime
@@ -95,7 +136,10 @@ handoff.
 9. Persist `activation_committed` only after both surfaces agree.
 
 If any check fails, keep the gateway blocked, terminate the full process tree,
-and release or revoke the reservation according to the failure policy.
+release or revoke the reservation according to the failure policy, quarantine
+redacted evidence, and write a signed failure record. The failure record must
+bind the transaction, package, authorization sequence, reservation, and
+failure reason.
 
 ## Phase 5: Evidence run
 

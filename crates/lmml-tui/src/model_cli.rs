@@ -236,6 +236,27 @@ pub(crate) enum ModelCommand {
         /// Public trust-root JSON.
         #[arg(long)]
         trust_root: PathBuf,
+        /// Independent public trust-root JSON for operator activation.
+        #[arg(long)]
+        operator_trust_root: PathBuf,
+        /// Optional public CMIO signer trust-root JSON.
+        #[arg(long)]
+        cmio_trust_root: Option<PathBuf>,
+        /// Versioned CMIO admission policy identifier.
+        #[arg(long)]
+        cmio_policy_id: String,
+        /// Hash of the versioned CMIO admission policy.
+        #[arg(long)]
+        cmio_policy_hash: String,
+        /// Versioned trusted-time policy identifier.
+        #[arg(long, default_value = "lmml/system-clock/v1")]
+        time_policy_id: String,
+        /// Maximum permitted activation clock skew.
+        #[arg(long, default_value_t = 300)]
+        time_max_skew_seconds: u64,
+        /// Maximum activation age at preflight.
+        #[arg(long, default_value_t = 3600)]
+        time_max_age_seconds: u64,
         /// Stable package identifier.
         #[arg(long)]
         package_id: String,
@@ -263,9 +284,9 @@ pub(crate) enum ModelCommand {
         /// Public trust-root JSON.
         #[arg(long)]
         trust_root: PathBuf,
-        /// Protected Ed25519 PKCS#8 key reference.
+        /// Protected signer reference (`fd:<n>` or explicit `file:<path>` backend).
         #[arg(long)]
-        private_key: PathBuf,
+        signing_key_ref: String,
         /// Content-addressed package-store root.
         #[arg(long)]
         store_dir: PathBuf,
@@ -281,25 +302,40 @@ pub(crate) enum ModelCommand {
         /// Public trust-root JSON.
         #[arg(long)]
         trust_root: PathBuf,
-        /// Protected Ed25519 PKCS#8 key reference.
+        /// Independent public trust-root JSON for operator activation.
         #[arg(long)]
-        private_key: PathBuf,
+        operator_trust_root: PathBuf,
+        /// Protected signer reference (`fd:<n>` or explicit `file:<path>` backend).
+        #[arg(long)]
+        signing_key_ref: String,
         /// Stable operator activation identifier.
         #[arg(long)]
         activation_id: String,
         /// Operator identity.
         #[arg(long)]
         operator_id: String,
-        /// Monotonic activation sequence.
-        #[arg(long)]
-        activation_sequence: u64,
-        /// RFC3339 activation timestamp.
-        #[arg(long)]
-        activated_at: String,
         /// Durable external activation anti-replay anchor.
         #[arg(long)]
         activation_anchor: PathBuf,
         /// Output activated package JSON. Must not already exist.
+        #[arg(long)]
+        output: PathBuf,
+        /// Emit machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Initialize the external activation anchor through a signed ceremony.
+    QualificationActivationAnchorInitialize {
+        /// Public trust-root JSON.
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Protected signer reference (`fd:<n>` or explicit `file:<path>` backend).
+        #[arg(long)]
+        signing_key_ref: String,
+        /// Non-zero revocation-state hash accepted by the ceremony.
+        #[arg(long)]
+        revocation_state_hash: String,
+        /// Destination anchor. It must not already exist.
         #[arg(long)]
         output: PathBuf,
         /// Emit machine-readable output.
@@ -712,6 +748,13 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
         ModelCommand::QualificationPackageAssemble {
             input,
             trust_root,
+            operator_trust_root,
+            cmio_trust_root,
+            cmio_policy_id,
+            cmio_policy_hash,
+            time_policy_id,
+            time_max_skew_seconds,
+            time_max_age_seconds,
             package_id,
             authorization_anchor_hash,
             revocation_anchor_hash,
@@ -721,6 +764,13 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
         } => qualification_package_assemble(QualificationPackageAssembly {
             input_path: &input,
             trust_root_path: &trust_root,
+            operator_trust_root_path: &operator_trust_root,
+            cmio_trust_root_path: cmio_trust_root.as_deref(),
+            cmio_policy_id: &cmio_policy_id,
+            cmio_policy_hash: &cmio_policy_hash,
+            time_policy_id: &time_policy_id,
+            time_max_skew_seconds,
+            time_max_age_seconds,
             package_id: &package_id,
             authorization_anchor: &authorization_anchor_hash,
             revocation_anchor: &revocation_anchor_hash,
@@ -731,33 +781,44 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
         ModelCommand::QualificationPackageSign {
             package,
             trust_root,
-            private_key,
+            signing_key_ref,
             store_dir,
             json,
-        } => qualification_package_sign(&package, &trust_root, &private_key, &store_dir, json),
+        } => qualification_package_sign(&package, &trust_root, &signing_key_ref, &store_dir, json),
         ModelCommand::QualificationPackageActivate {
             package,
             trust_root,
-            private_key,
+            operator_trust_root,
+            signing_key_ref,
             activation_id,
             operator_id,
-            activation_sequence,
-            activated_at,
             activation_anchor,
             output,
             json,
         } => qualification_package_activate(QualificationPackageActivationOptions {
             package: &package,
             trust_root: &trust_root,
-            private_key: &private_key,
+            operator_trust_root: &operator_trust_root,
+            signing_key_ref: &signing_key_ref,
             activation_id: &activation_id,
             operator_id: &operator_id,
-            activation_sequence,
-            activated_at: &activated_at,
             activation_anchor: &activation_anchor,
             output: &output,
             json,
         }),
+        ModelCommand::QualificationActivationAnchorInitialize {
+            trust_root,
+            signing_key_ref,
+            revocation_state_hash,
+            output,
+            json,
+        } => qualification_activation_anchor_initialize(
+            &trust_root,
+            &signing_key_ref,
+            &revocation_state_hash,
+            &output,
+            json,
+        ),
         ModelCommand::QualificationSimulate {
             input,
             transaction_id,
@@ -1552,6 +1613,13 @@ fn qualification_preflight(
 struct QualificationPackageAssembly<'a> {
     input_path: &'a Path,
     trust_root_path: &'a Path,
+    operator_trust_root_path: &'a Path,
+    cmio_trust_root_path: Option<&'a Path>,
+    cmio_policy_id: &'a str,
+    cmio_policy_hash: &'a str,
+    time_policy_id: &'a str,
+    time_max_skew_seconds: u64,
+    time_max_age_seconds: u64,
     package_id: &'a str,
     authorization_anchor: &'a str,
     revocation_anchor: &'a str,
@@ -1564,6 +1632,13 @@ fn qualification_package_assemble(options: QualificationPackageAssembly<'_>) -> 
     let QualificationPackageAssembly {
         input_path,
         trust_root_path,
+        operator_trust_root_path,
+        cmio_trust_root_path,
+        cmio_policy_id,
+        cmio_policy_hash,
+        time_policy_id,
+        time_max_skew_seconds,
+        time_max_age_seconds,
         package_id,
         authorization_anchor,
         revocation_anchor,
@@ -1578,6 +1653,37 @@ fn qualification_package_assemble(options: QualificationPackageAssembly<'_>) -> 
     let trust_root = match lmml_substrate::load_approval_trust_root(trust_root_path) {
         Ok(root) => root,
         Err(error) => return model_cli_error("qualification trust root", error),
+    };
+    let operator_trust_root =
+        match lmml_substrate::load_approval_trust_root(operator_trust_root_path) {
+            Ok(root) => root,
+            Err(error) => return model_cli_error("operator trust root", error),
+        };
+    let cmio_trust_root = match cmio_trust_root_path {
+        Some(path) => match lmml_substrate::load_approval_trust_root(path) {
+            Ok(root) => Some(root),
+            Err(error) => return model_cli_error("CMIO trust root", error),
+        },
+        None => None,
+    };
+    let cmio_policy_hash = match lmml_substrate::Hash256::parse(cmio_policy_hash) {
+        Ok(hash) => hash,
+        Err(error) => return model_cli_error("CMIO policy hash", error),
+    };
+    let mut trusted_time_policy = lmml_substrate::QualificationTrustedTimePolicy {
+        schema_version: lmml_substrate::SCHEMA_VERSION,
+        policy_id: time_policy_id.to_string(),
+        time_source: time_policy_id.to_string(),
+        max_clock_skew_seconds: time_max_skew_seconds,
+        max_activation_age_seconds: time_max_age_seconds,
+        policy_hash: lmml_substrate::sha256_data(b"uninitialized-time-policy"),
+    };
+    trusted_time_policy.policy_hash = {
+        let mut unsigned = trusted_time_policy.clone();
+        unsigned.policy_hash = lmml_substrate::Hash256::parse("0".repeat(64)).expect("zero hash");
+        lmml_substrate::sha256_data(
+            &serde_json::to_vec(&unsigned).expect("time policy serialization"),
+        )
     };
     if trust_root.key_id != input.authorization.signing_key_id
         || lmml_substrate::sha256_data(trust_root.public_key_hex.as_bytes())
@@ -1624,6 +1730,13 @@ fn qualification_package_assemble(options: QualificationPackageAssembly<'_>) -> 
         package_hash: lmml_substrate::sha256_data(b"unsigned-package"),
         trust_root_id: trust_root.key_id,
         trust_root_fingerprint: lmml_substrate::sha256_data(trust_root.public_key_hex.as_bytes()),
+        operator_trust_root,
+        cmio_trust_root,
+        cmio_policy: lmml_substrate::QualificationPolicyReference {
+            policy_id: cmio_policy_id.to_string(),
+            policy_hash: cmio_policy_hash,
+        },
+        trusted_time_policy,
         authorization_anchor_hash,
         revocation_anchor_hash,
         activation_anchor_hash,
@@ -1689,7 +1802,7 @@ fn qualification_package_assemble(options: QualificationPackageAssembly<'_>) -> 
 fn qualification_package_sign(
     package_path: &Path,
     trust_root_path: &Path,
-    private_key_path: &Path,
+    signing_key_ref: &str,
     store_root: &Path,
     json: bool,
 ) -> i32 {
@@ -1701,9 +1814,9 @@ fn qualification_package_sign(
         Ok(root) => root,
         Err(error) => return model_cli_error("qualification trust root", error),
     };
-    let private_key = match std::fs::read(private_key_path) {
+    let private_key = match resolve_qualification_signing_key(signing_key_ref) {
         Ok(key) => key,
-        Err(error) => return model_cli_error("qualification signing key", error),
+        Err(error) => return model_cli_error("qualification signing key reference", error),
     };
     if package.trust_root_id != trust_root.key_id
         || package.trust_root_fingerprint
@@ -1773,11 +1886,10 @@ fn qualification_package_sign(
 struct QualificationPackageActivationOptions<'a> {
     package: &'a Path,
     trust_root: &'a Path,
-    private_key: &'a Path,
+    operator_trust_root: &'a Path,
+    signing_key_ref: &'a str,
     activation_id: &'a str,
     operator_id: &'a str,
-    activation_sequence: u64,
-    activated_at: &'a str,
     activation_anchor: &'a Path,
     output: &'a Path,
     json: bool,
@@ -1787,11 +1899,10 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
     let QualificationPackageActivationOptions {
         package: package_path,
         trust_root: trust_root_path,
-        private_key: private_key_path,
+        operator_trust_root: operator_trust_root_path,
+        signing_key_ref,
         activation_id,
         operator_id,
-        activation_sequence,
-        activated_at,
         activation_anchor,
         output,
         json,
@@ -1804,9 +1915,22 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
         Ok(root) => root,
         Err(error) => return model_cli_error("qualification trust root", error),
     };
-    let private_key = match std::fs::read(private_key_path) {
+    let operator_trust_root =
+        match lmml_substrate::load_approval_trust_root(operator_trust_root_path) {
+            Ok(root) => root,
+            Err(error) => return model_cli_error("operator trust root", error),
+        };
+    if package.input.trust_root.key_id != trust_root.key_id
+        || package.operator_trust_root != operator_trust_root
+    {
+        return model_cli_error(
+            "qualification trust roots",
+            "runtime or operator trust-root binding mismatch",
+        );
+    }
+    let private_key = match resolve_qualification_signing_key(signing_key_ref) {
         Ok(key) => key,
-        Err(error) => return model_cli_error("qualification signing key", error),
+        Err(error) => return model_cli_error("qualification signing key reference", error),
     };
     if let Err(error) = package.validate_preflight(false) {
         return model_cli_error("qualification package", error);
@@ -1815,15 +1939,33 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
         Ok(hash) => hash,
         Err(error) => return model_cli_error("qualification activation", error),
     };
+    let activation_sequence = match lmml_substrate::allocate_qualification_activation_sequence(
+        activation_anchor,
+        &package.package_hash,
+        package.input.authorization.sequence,
+        package.input.authorization.trust_root_epoch,
+        &package.input.authorization.revocation_state_hash,
+    ) {
+        Ok(sequence) => sequence,
+        Err(error) => return model_cli_error("qualification activation anchor", error),
+    };
+    let activated_at = match time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+    {
+        Ok(value) => value,
+        Err(error) => return model_cli_error("qualification activation time", error),
+    };
     let mut activation = lmml_substrate::QualificationOperatorActivation {
         activation_id: activation_id.to_string(),
         operator_id: operator_id.to_string(),
-        activated_at: activated_at.to_string(),
+        activated_at,
+        time_source: "lmml/system-clock/v1".into(),
         package_hash: package.package_hash.clone(),
         authorization_id: package.input.authorization.authorization_id.clone(),
         authorization_sequence: package.input.authorization.sequence,
         activation_sequence,
         signing_key_id: String::new(),
+        signing_scope: "operator-activation".into(),
         public_key_fingerprint: zero,
         trust_root_epoch: 0,
         revocation_state_hash: package.input.authorization.revocation_state_hash.clone(),
@@ -1832,7 +1974,7 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
     };
     if let Err(error) = lmml_substrate::sign_qualification_operator_activation(
         &mut activation,
-        &trust_root,
+        &operator_trust_root,
         &private_key,
     ) {
         return model_cli_error("qualification activation signing", error);
@@ -1889,6 +2031,69 @@ fn qualification_package_activate(options: QualificationPackageActivationOptions
     0
 }
 
+fn qualification_activation_anchor_initialize(
+    trust_root_path: &Path,
+    signing_key_ref: &str,
+    revocation_state_hash: &str,
+    output: &Path,
+    json: bool,
+) -> i32 {
+    let trust_root = match lmml_substrate::load_approval_trust_root(trust_root_path) {
+        Ok(root) => root,
+        Err(error) => return model_cli_error("qualification trust root", error),
+    };
+    let revocation_state_hash = match lmml_substrate::Hash256::parse(revocation_state_hash) {
+        Ok(hash) => hash,
+        Err(error) => return model_cli_error("revocation state hash", error),
+    };
+    let private_key = match resolve_qualification_signing_key(signing_key_ref) {
+        Ok(key) => key,
+        Err(error) => return model_cli_error("qualification signing key reference", error),
+    };
+    let mut initialization = lmml_substrate::QualificationActivationAnchorInitialization {
+        schema_version: lmml_substrate::SCHEMA_VERSION,
+        signing_key_id: String::new(),
+        public_key_fingerprint: lmml_substrate::sha256_data(b"uninitialized"),
+        trust_root_epoch: 0,
+        revocation_state_hash,
+        signature_hex: String::new(),
+    };
+    if let Err(error) = lmml_substrate::sign_qualification_activation_anchor_initialization(
+        &mut initialization,
+        &trust_root,
+        &private_key,
+    ) {
+        return model_cli_error("qualification anchor initialization signing", error);
+    }
+    let anchor = match lmml_substrate::initialize_qualification_activation_anchor(
+        output,
+        &initialization,
+        &trust_root,
+        &private_key,
+    ) {
+        Ok(anchor) => anchor,
+        Err(error) => return model_cli_error("qualification activation anchor", error),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "anchor": output,
+                "state_hash": anchor.state_hash,
+                "initialized": true,
+                "launch_free": true,
+            })
+        );
+    } else {
+        println!(
+            "initialized qualification activation anchor: {}",
+            output.display()
+        );
+        println!("state hash: {}", anchor.state_hash);
+    }
+    0
+}
+
 fn write_immutable_file(path: &Path, payload: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -1911,6 +2116,24 @@ fn write_immutable_file(path: &Path, payload: &[u8]) -> Result<(), String> {
         .map_err(|error| error.to_string())?
         .sync_all()
         .map_err(|error| error.to_string())
+}
+
+fn resolve_qualification_signing_key(reference: &str) -> Result<Vec<u8>, String> {
+    if let Some(fd) = reference.strip_prefix("fd:") {
+        let descriptor = fd
+            .parse::<u32>()
+            .map_err(|_| "signing-key-ref fd is invalid".to_string())?;
+        return std::fs::read(format!("/proc/self/fd/{descriptor}"))
+            .map_err(|error| format!("protected signing fd unavailable: {error}"));
+    }
+    if let Some(path) = reference.strip_prefix("file:") {
+        if path.is_empty() {
+            return Err("protected signing file reference is empty".into());
+        }
+        return std::fs::read(path)
+            .map_err(|error| format!("protected signing file unavailable: {error}"));
+    }
+    Err("signing-key-ref must use fd:<n> or explicit file:<path> backend".into())
 }
 
 fn qualification_recover(
