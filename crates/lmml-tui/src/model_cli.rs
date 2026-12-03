@@ -225,6 +225,33 @@ pub(crate) enum ModelCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Assemble an unsigned review package without probing or launching.
+    QualificationPackageAssemble {
+        /// JSON qualification transaction input.
+        #[arg(long)]
+        input: PathBuf,
+        /// Public trust-root JSON.
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Stable package identifier.
+        #[arg(long)]
+        package_id: String,
+        /// External authorization-anchor hash.
+        #[arg(long)]
+        authorization_anchor_hash: String,
+        /// External revocation-anchor hash.
+        #[arg(long)]
+        revocation_anchor_hash: String,
+        /// External activation-anchor hash.
+        #[arg(long)]
+        activation_anchor_hash: String,
+        /// Destination package JSON. Must not already exist.
+        #[arg(long)]
+        output: PathBuf,
+        /// Emit machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Execute the complete launch-free qualification lifecycle from a JSON input.
     QualificationSimulate {
         /// JSON qualification transaction input.
@@ -622,6 +649,25 @@ pub(crate) async fn run(command: ModelCommand) -> i32 {
             require_activation,
             json,
         } => qualification_preflight(&package, require_activation, json),
+        ModelCommand::QualificationPackageAssemble {
+            input,
+            trust_root,
+            package_id,
+            authorization_anchor_hash,
+            revocation_anchor_hash,
+            activation_anchor_hash,
+            output,
+            json,
+        } => qualification_package_assemble(QualificationPackageAssembly {
+            input_path: &input,
+            trust_root_path: &trust_root,
+            package_id: &package_id,
+            authorization_anchor: &authorization_anchor_hash,
+            revocation_anchor: &revocation_anchor_hash,
+            activation_anchor: &activation_anchor_hash,
+            output: &output,
+            json,
+        }),
         ModelCommand::QualificationSimulate {
             input,
             transaction_id,
@@ -1391,6 +1437,143 @@ fn qualification_preflight(package_path: &Path, require_activation: bool, json: 
         println!("package: {}", output["package_id"]);
         println!("launch: deferred");
         println!("hardware probe: deferred");
+    }
+    0
+}
+
+struct QualificationPackageAssembly<'a> {
+    input_path: &'a Path,
+    trust_root_path: &'a Path,
+    package_id: &'a str,
+    authorization_anchor: &'a str,
+    revocation_anchor: &'a str,
+    activation_anchor: &'a str,
+    output: &'a Path,
+    json: bool,
+}
+
+fn qualification_package_assemble(options: QualificationPackageAssembly<'_>) -> i32 {
+    let QualificationPackageAssembly {
+        input_path,
+        trust_root_path,
+        package_id,
+        authorization_anchor,
+        revocation_anchor,
+        activation_anchor,
+        output,
+        json,
+    } = options;
+    let input: lmml_substrate::QualificationTransactionInput = match read_json(input_path) {
+        Ok(input) => input,
+        Err(error) => return model_cli_error("qualification input", error),
+    };
+    let trust_root = match lmml_substrate::load_approval_trust_root(trust_root_path) {
+        Ok(root) => root,
+        Err(error) => return model_cli_error("qualification trust root", error),
+    };
+    if trust_root.key_id != input.authorization.signing_key_id
+        || lmml_substrate::sha256_data(trust_root.public_key_hex.as_bytes())
+            != input.authorization.public_key_fingerprint
+    {
+        return model_cli_error(
+            "qualification trust root",
+            "trust-root identity does not match authorization",
+        );
+    }
+    let parse_hash = |value: &str, name: &str| match lmml_substrate::Hash256::parse(value) {
+        Ok(hash) => Ok(hash),
+        Err(error) => Err(model_cli_error(name, error)),
+    };
+    let authorization_anchor_hash = match parse_hash(authorization_anchor, "authorization anchor") {
+        Ok(hash) => hash,
+        Err(code) => return code,
+    };
+    let revocation_anchor_hash = match parse_hash(revocation_anchor, "revocation anchor") {
+        Ok(hash) => hash,
+        Err(code) => return code,
+    };
+    let activation_anchor_hash = match parse_hash(activation_anchor, "activation anchor") {
+        Ok(hash) => hash,
+        Err(code) => return code,
+    };
+    if package_id.trim().is_empty() {
+        return model_cli_error("qualification package", "package ID must not be empty");
+    }
+    let is_zero_hash =
+        |hash: &lmml_substrate::Hash256| hash.as_str().bytes().all(|byte| byte == b'0');
+    if is_zero_hash(&authorization_anchor_hash)
+        || is_zero_hash(&revocation_anchor_hash)
+        || is_zero_hash(&activation_anchor_hash)
+    {
+        return model_cli_error(
+            "qualification package",
+            "authorization, revocation, and activation anchors must be non-zero",
+        );
+    }
+    let mut package = lmml_substrate::QualificationPackage {
+        schema_version: lmml_substrate::SCHEMA_VERSION,
+        package_id: package_id.to_string(),
+        package_hash: lmml_substrate::sha256_data(b"unsigned-package"),
+        trust_root_id: trust_root.key_id,
+        trust_root_fingerprint: lmml_substrate::sha256_data(trust_root.public_key_hex.as_bytes()),
+        authorization_anchor_hash,
+        revocation_anchor_hash,
+        activation_anchor_hash,
+        input,
+        activation: None,
+    };
+    package.package_hash = match package.content_hash() {
+        Ok(hash) => hash,
+        Err(error) => return model_cli_error("qualification package hash", error),
+    };
+    let payload = match serde_json::to_vec_pretty(&package) {
+        Ok(payload) => payload,
+        Err(error) => return model_cli_error("qualification package serialization", error),
+    };
+    let parent = match output.parent() {
+        Some(parent) => parent,
+        None => return model_cli_error("qualification package output", "output has no parent"),
+    };
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        return model_cli_error("qualification package output", error);
+    }
+    let mut temporary = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(file) => file,
+        Err(error) => return model_cli_error("qualification package output", error),
+    };
+    use std::io::Write;
+    if let Err(error) = temporary.write_all(&payload) {
+        return model_cli_error("qualification package output", error);
+    }
+    if let Err(error) = temporary.as_file().sync_all() {
+        return model_cli_error("qualification package output", error);
+    }
+    if output.exists() {
+        return model_cli_error("qualification package output", "destination already exists");
+    }
+    if let Err(error) = temporary.persist_noclobber(output) {
+        return model_cli_error("qualification package output", error.error);
+    }
+    if let Ok(directory) = std::fs::File::open(parent) {
+        if let Err(error) = directory.sync_all() {
+            return model_cli_error("qualification package output", error);
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "package": output,
+                "package_id": package.package_id,
+                "package_hash": package.package_hash,
+                "signed": false,
+                "launch_free": true,
+            })
+        );
+    } else {
+        println!("unsigned qualification package: {}", output.display());
+        println!("package hash: {}", package.package_hash);
+        println!("status: review/signing required");
     }
     0
 }
