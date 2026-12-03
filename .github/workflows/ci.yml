@@ -24,7 +24,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: bash .github/scripts/annotate-build.sh cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test lmml-api
         run: cargo test -p lmml-api -- --test-threads=1
@@ -105,6 +105,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash .github/scripts/annotate-build.sh cargo test --locked -p lmml-substrate --lib --no-run
           cargo test --locked -p lmml-substrate --lib qualification_tx::publication::platform_tests::native_non_linux_ -- --list | tee native-publication-tests.txt
           for case in new_store existing_bundle interrupted_publication; do
             grep -Fx "qualification_tx::publication::platform_tests::native_non_linux_${case}_is_rejected: test" native-publication-tests.txt
