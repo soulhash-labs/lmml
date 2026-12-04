@@ -501,6 +501,27 @@ release provides and documents a compatible projector. For manually converted
 safetensors, convert to a GGUF that preserves the embedded MTP block before
 selecting the LMML profile.
 
+### Liquid Fusion VL 2B
+
+LMML includes the `liquid-fusion-vl-q8-128k` profile for local
+`Liquid-Fusion-VL-2B-Q8_0.gguf` deployments. It automatically binds the matching
+F16 vision projector, enables GPU offload and flash attention, sets a 128,000
+token context, and applies the developer's low-temperature sampling defaults:
+
+```text
+model:  Liquid-Fusion-VL-2B-Q8_0.gguf
+mmproj: mmproj-Liquid-Fusion-VL-2B-F16.gguf
+ctx:    128000
+args:   --temp 0.1 --top-p 1.0 --top-k 50 --min-p 0.0
+        --repeat-penalty 1.1 --no-reasoning-preserve
+```
+
+Place both files in LMML's configured models directory. The profile preserves
+the port configured in Settings, including non-default ports such as `8089`.
+The model and projector are not bundled by LMML. Image understanding and tool
+calling still require a llama.cpp build with the model support and should be
+validated on the target hardware before production use.
+
 ### Gemma 4
 
 Gemma 4 support includes QAT-oriented guidance and an MTP profile for speculative

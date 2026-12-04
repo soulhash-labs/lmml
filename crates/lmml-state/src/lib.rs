@@ -771,7 +771,50 @@ fn builtin_model_profiles(slot_save_path: String) -> Vec<ModelRuntimeProfile> {
             model: PathBuf::from("Gemma4-12B-QAT-Q4_K_M.gguf"),
             server: gemma4_mtp_server_config(&slot_save_path),
         },
+        ModelRuntimeProfile {
+            name: "liquid-fusion-vl-q8-128k".to_string(),
+            model: PathBuf::from("Liquid-Fusion-VL-2B-Q8_0.gguf"),
+            server: liquid_fusion_vl_server_config(&slot_save_path),
+        },
     ]
+}
+
+fn liquid_fusion_vl_server_config(slot_save_path: &str) -> ServerConfig {
+    let mmproj = Path::new(slot_save_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(slot_save_path))
+        .join("models")
+        .join("mmproj-Liquid-Fusion-VL-2B-F16.gguf");
+
+    ServerConfig {
+        port: 8080,
+        host: "127.0.0.1".to_string(),
+        ctx_size: 128_000,
+        n_gpu_layers: 999,
+        batch_size: 512,
+        ubatch_size: 512,
+        threads: 8,
+        flash_attn: true,
+        mlock: false,
+        api_key: String::new(),
+        jinja: false,
+        chat_template: String::new(),
+        extra_args: vec![
+            "--mmproj".to_string(),
+            mmproj.display().to_string(),
+            "--temp".to_string(),
+            "0.1".to_string(),
+            "--top-p".to_string(),
+            "1.0".to_string(),
+            "--top-k".to_string(),
+            "50".to_string(),
+            "--min-p".to_string(),
+            "0.0".to_string(),
+            "--repeat-penalty".to_string(),
+            "1.1".to_string(),
+            "--no-reasoning-preserve".to_string(),
+        ],
+    }
 }
 
 fn bc250_qwen9b_vulkan_server_config(slot_save_path: &str) -> ServerConfig {
@@ -1750,6 +1793,34 @@ mod tests {
         );
         assert_eq!(model_state.active_ocr_profile, "unlimited-ocr-q8-mtmd");
         assert_eq!(model_state.ocr_profiles.len(), 1);
+    }
+
+    #[test]
+    fn liquid_fusion_profile_binds_projector_and_sampling_defaults() {
+        let mut model_state = ModelState::default();
+        model_state.ensure_builtin_profiles();
+
+        let profile = model_state
+            .runtime_profile_for_path(Path::new("/models/Liquid-Fusion-VL-2B-Q8_0.gguf"))
+            .expect("Liquid Fusion profile");
+
+        assert_eq!(profile.name, "liquid-fusion-vl-q8-128k");
+        assert_eq!(profile.server.ctx_size, 128_000);
+        assert_eq!(profile.server.n_gpu_layers, 999);
+        assert!(profile.server.flash_attn);
+        assert_eq!(profile.server.extra_args[0], "--mmproj");
+        assert!(profile.server.extra_args[1]
+            .ends_with("models/mmproj-Liquid-Fusion-VL-2B-F16.gguf"));
+        assert!(profile
+            .server
+            .extra_args
+            .windows(2)
+            .any(|args| args[0] == "--temp" && args[1] == "0.1"));
+        assert!(profile
+            .server
+            .extra_args
+            .iter()
+            .any(|arg| arg == "--no-reasoning-preserve"));
     }
 
     #[test]
